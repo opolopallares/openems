@@ -54,6 +54,7 @@
 	bnd.identity;id='io.openems.edge.batteryinverter.kaco.blueplanetgridsave',\
 	bnd.identity;id='io.openems.edge.batteryinverter.refu',\
 	bnd.identity;id='io.openems.edge.batteryinverter.sinexcel',\
+	bnd.identity;id='io.openems.edge.batteryinverter.sofar.hyd',\
 	bnd.identity;id='io.openems.edge.bosch.bpts5hybrid',\
 	bnd.identity;id='io.openems.edge.braiinsos',\
 	bnd.identity;id='io.openems.edge.bridge.http',\
@@ -99,6 +100,7 @@
 	bnd.identity;id='io.openems.edge.controller.ess.sohcycle',\
 	bnd.identity;id='io.openems.edge.controller.ess.standby',\
 	bnd.identity;id='io.openems.edge.controller.ess.timeofusetariff',\
+	bnd.identity;id='io.openems.edge.controller.evcc.batterybridge',\
 	bnd.identity;id='io.openems.edge.controller.evcs',\
 	bnd.identity;id='io.openems.edge.controller.evcs.fixactivepower',\
 	bnd.identity;id='io.openems.edge.controller.evse',\
@@ -131,6 +133,7 @@
 	bnd.identity;id='io.openems.edge.evcs.abl',\
 	bnd.identity;id='io.openems.edge.evcs.cluster',\
 	bnd.identity;id='io.openems.edge.evcs.core',\
+	bnd.identity;id='io.openems.edge.evcs.evcc',\
 	bnd.identity;id='io.openems.edge.evcs.goe',\
 	bnd.identity;id='io.openems.edge.evcs.goe.chargerhome',\
 	bnd.identity;id='io.openems.edge.evcs.heidelberg',\
@@ -261,6 +264,7 @@
 	io.openems.edge.batteryinverter.kaco.blueplanetgridsave;version=snapshot,\
 	io.openems.edge.batteryinverter.refu;version=snapshot,\
 	io.openems.edge.batteryinverter.sinexcel;version=snapshot,\
+	io.openems.edge.batteryinverter.sofar.hyd;version=snapshot,\
 	io.openems.edge.bosch.bpts5hybrid;version=snapshot,\
 	io.openems.edge.braiinsos;version=snapshot,\
 	io.openems.edge.bridge.http;version=snapshot,\
@@ -307,6 +311,7 @@
 	io.openems.edge.controller.ess.sohcycle;version=snapshot,\
 	io.openems.edge.controller.ess.standby;version=snapshot,\
 	io.openems.edge.controller.ess.timeofusetariff;version=snapshot,\
+	io.openems.edge.controller.evcc.batterybridge;version=snapshot,\
 	io.openems.edge.controller.evcs;version=snapshot,\
 	io.openems.edge.controller.evcs.fixactivepower;version=snapshot,\
 	io.openems.edge.controller.evse;version=snapshot,\
@@ -342,6 +347,7 @@
 	io.openems.edge.evcs.api;version=snapshot,\
 	io.openems.edge.evcs.cluster;version=snapshot,\
 	io.openems.edge.evcs.core;version=snapshot,\
+	io.openems.edge.evcs.evcc;version=snapshot,\
 	io.openems.edge.evcs.goe;version=snapshot,\
 	io.openems.edge.evcs.goe.chargerhome;version=snapshot,\
 	io.openems.edge.evcs.heidelberg;version=snapshot,\

@@ -53,4 +53,11 @@ export class SettingsComponent implements OnInit {
             );
         });
     }
+
+    protected isEdgeBackend(): boolean {
+        return environment.backend === "OpenEMS Backend";
+    }
+    protected showEnergyJourney(): boolean {
+        return environment.icons.ENERGY_JOURNEY !== null;
+    }
 }

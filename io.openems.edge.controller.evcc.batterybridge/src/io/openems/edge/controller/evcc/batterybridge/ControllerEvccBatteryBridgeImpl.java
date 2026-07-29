@@ -89,6 +89,18 @@ import io.openems.edge.ess.power.api.Relationship;
  * defaultMaxPower als Fallback in beide Richtungen verwendet (volle
  * Freigabe, keine zusaetzliche Einschraenkung durch diesen Controller).
  *
+ * VERFEINERUNG (2026-07-27): Statt "irgendein Loadpoint laedt" als Trigger
+ * zu nehmen, bilden wir jetzt evccs eigenes natives Feature
+ * "batteryDischargeControl" nach (siehe GitHub-Issue #10379): Sperren nur
+ * bei Schnellladen (mode=="now") ODER aktivem Zielzeit-Plan
+ * (planActive==true) - NICHT bei normalem PV-/MinPV-Laden, wo die
+ * Hausbatterie weiterhin normal mitregeln soll. Zusaetzlich wird das
+ * globale Flag "batteryDischargeControl" respektiert: steht es im
+ * evcc-Frontend auf "aus", greift diese Bruecke gar nicht erst ein - der
+ * Nutzer behaelt so echte Kontrolle ueber den Frontend-Schalter, auch wenn
+ * evccs eigener (fehleranfaelliger) Schreibmechanismus dabei ungenutzt
+ * bleibt.
+ *
  * Bei Fehlern (evcc nicht erreichbar, JSON kaputt): NICHTS aendern, den
  * zuletzt bekannten Zustand beibehalten, statt versehentlich freizugeben
  * oder zu sperren. Ein Fehlerzaehler wird geloggt.
@@ -192,9 +204,29 @@ public class ControllerEvccBatteryBridgeImpl extends AbstractOpenemsComponent
 	}
 
 	/**
-	 * Fragt evcc ab und liest die Batterie-Suggestion aus. Wirft eine Exception
-	 * bei jedem Problem (Netzwerk, Parsing, kein Batteriegeraet gefunden) - der
-	 * Aufrufer faengt das ab und behaelt den letzten Zustand bei.
+	 * Fragt evcc ab und liest die Batterie-Suggestion aus - ABER NUR, wenn
+	 * tatsaechlich ein Fahrzeug laedt. Wirft eine Exception bei jedem Problem
+	 * (Netzwerk, Parsing, kein Batteriegeraet gefunden) - der Aufrufer faengt
+	 * das ab und behaelt den letzten Zustand bei.
+	 *
+	 * WICHTIGER FUND (2026-07-26): evcc hat eine EIGENE, von der Autoladung
+	 * unabhaengige Batterie-Planungslogik (sichtbar im "forecast"-Feld von
+	 * /api/state, z.B. ein selbst gesetztes 100%-bis-17:00-Ziel). Diese
+	 * Suggestion wurde live beobachtet, wie sie discharge:0 lieferte, OBWOHL
+	 * kein Fahrzeug verbunden war (connected:false) und keinerlei Ladevorgang
+	 * lief. Urspruenglich haben wir chargeW/dischargeW blind aus der
+	 * Suggestion uebernommen - das fuehrte dazu, dass die Hausbatterie bei
+	 * 2 kW Last und 83% SoC komplett stillstand und stattdessen aus dem Netz
+	 * bezogen wurde, weil evccs eigener (von uns nicht gewollter) Batterie-
+	 * Optimierer die Entladung sperrte.
+	 *
+	 * FIX: Wir pruefen zuerst ueber "loadpoints[].charging", ob irgendwo
+	 * tatsaechlich geladen wird. Nur dann wird evccs Suggestion angewendet
+	 * (Hauptzweck der Bridge: Batterie waehrend aktiver Autoladung nicht
+	 * unnoetig entladen lassen -> Rundlaufverluste vermeiden). Laedt kein
+	 * Fahrzeug, ignorieren wir evccs Suggestion komplett und geben volle
+	 * Freigabe - die Batteriesteuerung bleibt dann allein bei OpenEMS
+	 * (TimeOfUseTariff/Balancing), wie urspruenglich beabsichtigt.
 	 */
 	private BatteryLimits fetchBatterySuggestion() throws Exception {
 		var request = HttpRequest.newBuilder() //
@@ -216,6 +248,51 @@ public class ControllerEvccBatteryBridgeImpl extends AbstractOpenemsComponent
 			root = root.getAsJsonObject("result");
 		}
 
+		int maxPower = this.config.defaultMaxPower();
+
+		// --- NEU (2026-07-27): Praeziser Trigger statt "laedt irgendwie" --------
+		// evcc hat ein eigenes natives Feature ("batteryDischargeControl"), das
+		// laut Doku/Issue #10379 genau folgende Logik verfolgt:
+		//   fuer jeden Loadpoint: wenn (charging==true) UND
+		//   (mode=="now" [Schnellladen] ODER planActive==true [Zielzeit-Planung]),
+		//   dann soll die Hausbatterie am Entladen gehindert werden.
+		// Wir bilden das hier 1:1 nach, aber ueber GET (stabiler Lesepfad) statt
+		// evccs eigenem, fehleranfaelligen POST-Mechanismus. Reines PV-/MinPV-
+		// Laden loest die Sperre bewusst NICHT aus - da soll die Hausbatterie
+		// weiterhin normal am Ausgleich teilnehmen.
+		//
+		// Zusaetzlich wird das globale Flag "batteryDischargeControl" aus dem
+		// JSON-Root beachtet: steht es auf false, hat der Nutzer die Sperre im
+		// evcc-Frontend bewusst deaktiviert - dann greifen wir grundsaetzlich
+		// nicht ein, unabhaengig vom Ladezustand.
+		boolean dischargeControlEnabled = root.has("batteryDischargeControl")
+				&& root.get("batteryDischargeControl").getAsBoolean();
+
+		boolean shouldConsiderLocking = false;
+		if (dischargeControlEnabled && root.has("loadpoints") && root.get("loadpoints").isJsonArray()) {
+			for (JsonElement lpElement : root.getAsJsonArray("loadpoints")) {
+				JsonObject lp = lpElement.getAsJsonObject();
+				boolean charging = lp.has("charging") && lp.get("charging").getAsBoolean();
+				String mode = lp.has("mode") ? lp.get("mode").getAsString() : "";
+				boolean planActive = lp.has("planActive") && lp.get("planActive").getAsBoolean();
+
+				if (charging && ("now".equals(mode) || planActive)) {
+					shouldConsiderLocking = true;
+					break;
+				}
+			}
+		}
+
+		if (!shouldConsiderLocking) {
+			// Kein Schnelllade-/Plan-Vorgang (oder batteryDischargeControl im
+			// evcc-Frontend deaktiviert) - volle Freigabe, unabhaengig davon,
+			// was evccs eigene "suggestion" gerade sagen wuerde. Siehe
+			// Klassenkommentar zum urspruenglich entdeckten Bug (Sperre ohne
+			// jeglichen Ladevorgang).
+			return new BatteryLimits(maxPower, maxPower);
+		}
+
+		// --- Es wird geladen: evccs Suggestion normal auswerten -----------------
 		if (!root.has("battery")) {
 			throw new Exception("kein 'battery'-Feld in evcc-Antwort (kein Speicher konfiguriert?)");
 		}
@@ -233,7 +310,6 @@ public class ControllerEvccBatteryBridgeImpl extends AbstractOpenemsComponent
 		}
 		JsonObject suggestion = device.getAsJsonObject("suggestion");
 
-		int maxPower = this.config.defaultMaxPower();
 		// evcc liefert charge/discharge als positive Watt-Werte. Fehlen sie,
 		// als Fallback volle Freigabe (maxPower) statt vorsichtshalber 0 -
 		// ein fehlendes Feld soll nicht versehentlich die Batterie lahmlegen.

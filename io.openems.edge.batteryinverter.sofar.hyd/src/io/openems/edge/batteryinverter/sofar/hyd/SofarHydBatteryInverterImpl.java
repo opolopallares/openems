@@ -145,9 +145,9 @@ public class SofarHydBatteryInverterImpl extends AbstractOpenemsModbusComponent
 		// Lade-/Entladegrenzen fuer den Power-Solver.
 		// Ohne diese Werte haelt der Solver jede Anforderung auf 0 fest.
 		this.channel(ManagedSymmetricEss.ChannelId.ALLOWED_CHARGE_POWER)
-				.setNextValue(-config.maxApparentPower());
+				.setNextValue(-config.maxBatteryPower());
 		this.channel(ManagedSymmetricEss.ChannelId.ALLOWED_DISCHARGE_POWER)
-				.setNextValue(config.maxApparentPower());
+				.setNextValue(config.maxBatteryPower());
 		}
 	}
 

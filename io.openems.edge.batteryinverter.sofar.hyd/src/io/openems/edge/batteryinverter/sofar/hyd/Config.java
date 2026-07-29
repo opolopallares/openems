@@ -36,5 +36,11 @@ import org.osgi.service.metatype.annotations.ObjectClassDefinition;
 	@AttributeDefinition(name = "Max Apparent Power [VA]", description = "Maximale Scheinleistung des Wechselrichters (HYD 10KTL-3PH: 10000)")
 	int maxApparentPower() default 10000;
 
+	@AttributeDefinition(name = "Max Battery Charge/Discharge Power [W]", description = ""
+			+ "Maximale Lade-/Entladeleistung der Batterie selbst (DC-seitig). "
+			+ "Kann kleiner sein als Max Apparent Power (AC-seitige Wechselrichter-Nennleistung), "
+			+ "z.B. wenn die Batterie selbst leistungsbegrenzt ist.")
+	int maxBatteryPower() default 5000;
+
 	String webconsole_configurationFactory_nameHint() default "Battery-Inverter Sofar HYD [{id}]";
 }

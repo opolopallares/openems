@@ -1,0 +1,30 @@
+= openWB EVSE Charge-Point
+
+Integrates an openWB Software 2.x charge point via Modbus TCP Secondary mode.
+
+== Supported functions
+
+* Reads total and per-phase power
+* Reads imported charging energy
+* Reads phase voltages and currents
+* Reads plugged and charging status
+* Writes charging-current setpoint
+* Switches between one and three phases
+* Optionally enables the openWB Modbus heartbeat/watchdog
+
+== openWB configuration
+
+* Control mode: Secondary
+* Modbus Secondary: enabled
+* TCP port: 1502
+* Unit-ID: 1
+
+== Notes
+
+The phase switch follows the same register sequence as EVCC:
+
+. Write target phase count to register 10180
+. Write `1` to trigger register 10181
+
+The OpenEMS EVSE controller is responsible for stopping the charge and observing
+its dead time before it emits a phase-switch action.

@@ -1,0 +1,47 @@
+Installation
+============
+
+Copy the complete directory:
+
+  io.openems.edge.evse.chargepoint.openwb
+
+into the OpenEMS repository root.
+
+Build:
+
+  ./gradlew :io.openems.edge.evse.chargepoint.openwb:compileJava
+
+Add the generated bundle to the relevant .bndrun file if it is not discovered
+automatically.
+
+Recommended first configuration
+--------------------------------
+
+Bridge Modbus TCP:
+  IP: 192.168.2.9
+  Port: 1502
+
+Charge point:
+  id: evseChargePoint0
+  modbus_id: <your Modbus bridge ID>
+  modbusUnitId: 1
+  readOnly: false
+  enableHeartbeat: true
+  supportsPhaseSwitching: true
+  wiring: THREE_PHASE
+  minimumCurrent: 6000
+  maximumCurrent: 16000 (or the real installation limit)
+
+Testing order
+-------------
+
+1. Activate without Scheduler entry and verify all read channels.
+2. Temporarily set readOnly=true if read values need troubleshooting.
+3. Add Controller.Evse.Single and Controller.Evse.Cluster.
+4. Put only the Cluster Controller into Scheduler.FixedOrder.
+5. Test current control.
+6. Test FORCE_SINGLE_PHASE and FORCE_THREE_PHASE.
+
+The controller supplies the safe stop/dead-time sequence. The charge-point
+driver writes only target register 10180 and trigger register 10181, matching
+EVCC's proven implementation.

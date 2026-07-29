@@ -152,6 +152,7 @@
 	bnd.identity;id='io.openems.edge.evse.chargepoint.heidelberg',\
 	bnd.identity;id='io.openems.edge.evse.chargepoint.keba',\
 	bnd.identity;id='io.openems.edge.evse.chargepoint.mennekes',\
+	bnd.identity;id='io.openems.edge.evse.chargepoint.openwb',\
 	bnd.identity;id='io.openems.edge.evse.electricvehicle.generic',\
 	bnd.identity;id='io.openems.edge.fenecon.dess',\
 	bnd.identity;id='io.openems.edge.fenecon.mini',\
@@ -201,6 +202,7 @@
 	bnd.identity;id='io.openems.edge.predictor.persistencemodel',\
 	bnd.identity;id='io.openems.edge.predictor.production.linearmodel',\
 	bnd.identity;id='io.openems.edge.predictor.profileclusteringmodel',\
+	bnd.identity;id='io.openems.edge.predictor.pv.weather.forecast',\
 	bnd.identity;id='io.openems.edge.predictor.similardaymodel',\
 	bnd.identity;id='io.openems.edge.protectionrelay.telehaase',\
 	bnd.identity;id='io.openems.edge.pvinverter.cluster',\
@@ -367,6 +369,7 @@
 	io.openems.edge.evse.chargepoint.heidelberg;version=snapshot,\
 	io.openems.edge.evse.chargepoint.keba;version=snapshot,\
 	io.openems.edge.evse.chargepoint.mennekes;version=snapshot,\
+	io.openems.edge.evse.chargepoint.openwb;version=snapshot,\
 	io.openems.edge.evse.electricvehicle.generic;version=snapshot,\
 	io.openems.edge.fenecon.dess;version=snapshot,\
 	io.openems.edge.fenecon.mini;version=snapshot,\
@@ -420,6 +423,7 @@
 	io.openems.edge.predictor.persistencemodel;version=snapshot,\
 	io.openems.edge.predictor.production.linearmodel;version=snapshot,\
 	io.openems.edge.predictor.profileclusteringmodel;version=snapshot,\
+	io.openems.edge.predictor.pv.weather.forecast;version=snapshot,\
 	io.openems.edge.predictor.similardaymodel;version=snapshot,\
 	io.openems.edge.protectionrelay.telehaase;version=snapshot,\
 	io.openems.edge.pvinverter.api;version=snapshot,\
@@ -519,4 +523,5 @@
 	org.owasp.encoder;version='[1.4.0,1.4.1)',\
 	reactive-streams;version='[1.0.4,1.0.5)',\
 	rrd4j;version='[3.10.0,3.10.1)',\
-	stax2-api;version='[4.3.0,4.3.1)'
+	stax2-api;version='[4.3.0,4.3.1)',\
+

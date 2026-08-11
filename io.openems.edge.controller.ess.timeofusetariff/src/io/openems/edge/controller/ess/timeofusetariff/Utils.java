@@ -293,7 +293,7 @@ public final class Utils {
 		}
 	}
 
-	private static Integer calculateLimitChargePower(//
+	static Integer calculateLimitChargePower(//
 			ManagedSymmetricEss ess, OptimizationContext coc, Clock clock) {
 		final var now = ZonedDateTime.now(clock);
 		final int numFutureQuartersWithSurplus = Optional.ofNullable(//

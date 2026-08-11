@@ -26,6 +26,8 @@ import io.openems.edge.common.component.ComponentManager;
 import io.openems.edge.common.component.OpenemsComponent;
 import io.openems.edge.common.type.Phase.SingleOrAllPhase;
 import io.openems.edge.controller.api.Controller;
+import io.openems.edge.controller.ess.timeofusetariff.StateMachine;
+import io.openems.edge.controller.ess.timeofusetariff.TimeOfUseTariffController;
 import io.openems.edge.ess.api.ManagedSymmetricEss;
 import io.openems.edge.ess.power.api.Pwr;
 import io.openems.edge.ess.power.api.Relationship;
@@ -129,6 +131,15 @@ public class ControllerEvccBatteryBridgeImpl extends AbstractOpenemsComponent
 	@Reference
 	private ComponentManager componentManager;
 
+	@Reference
+	private TimeOfUseTariffController touController;
+
+	private Integer lastPrioritySoc;
+	private Integer lastBufferSoc;
+
+	private Integer lastResidualPower;
+	private boolean batteryPriorityActive = true;
+
 	public ControllerEvccBatteryBridgeImpl() {
 		super(//
 				OpenemsComponent.ChannelId.values(), //
@@ -153,6 +164,10 @@ public class ControllerEvccBatteryBridgeImpl extends AbstractOpenemsComponent
 		if (!this.isEnabled()) {
 			return;
 		}
+
+		this.updateEvccSocStrategy();
+		this.updateEvccResidualPower();
+
 
 		long now = System.currentTimeMillis();
 		if (now - this.lastPollMillis < this.config.pollIntervalSeconds() * 1000L) {
@@ -181,6 +196,146 @@ public class ControllerEvccBatteryBridgeImpl extends AbstractOpenemsComponent
 			}
 			this.applyLastKnownDecision();
 		}
+	}
+
+	private void updateEvccSocStrategy() {
+		StateMachine state = this.touController.getScheduledState();
+		if (state == null) return;
+		final int prioritySoc;
+		final int bufferSoc;
+		switch (state) {
+		case DELAY_CHARGE, LIMIT_CHARGE -> {
+			prioritySoc = this.config.touPrioritySoc();
+			bufferSoc = this.config.touBufferSoc();
+		}
+		default -> {
+			prioritySoc = this.config.normalPrioritySoc();
+			bufferSoc = this.config.normalBufferSoc();
+		}
+		}
+		if (prioritySoc < 0 || prioritySoc > 100 || bufferSoc < 0 || bufferSoc > 100 || bufferSoc <= prioritySoc) {
+			this.logWarn(this.log, "Ungueltige evcc SoC-Konfiguration: prioritySoc=" + prioritySoc + ", bufferSoc=" + bufferSoc);
+			return;
+		}
+		if (Integer.valueOf(prioritySoc).equals(this.lastPrioritySoc) && Integer.valueOf(bufferSoc).equals(this.lastBufferSoc)) return;
+		try {
+			boolean increasing = this.lastPrioritySoc == null || prioritySoc > this.lastPrioritySoc;
+			if (increasing) {
+				this.postEvccSoc("buffersoc", bufferSoc);
+				this.postEvccSoc("prioritysoc", prioritySoc);
+			} else {
+				this.postEvccSoc("prioritysoc", prioritySoc);
+				this.postEvccSoc("buffersoc", bufferSoc);
+			}
+			this.lastPrioritySoc = prioritySoc;
+			this.lastBufferSoc = bufferSoc;
+			this.logInfo(this.log, "ToU state=" + state + " -> evcc prioritySoc=" + prioritySoc + ", bufferSoc=" + bufferSoc);
+		} catch (Exception e) {
+			this.logWarn(this.log, "evcc SoC-Strategie konnte nicht gesetzt werden: " + e.getMessage());
+		}
+	}
+
+
+	private void updateEvccResidualPower() {
+		StateMachine state = this.touController.getScheduledState();
+		if (state == null) {
+			return;
+		}
+
+		try {
+			ManagedSymmetricEss ess = this.componentManager.getComponent(this.config.ess_id());
+			Integer soc = ess.getSoc().get();
+			if (soc == null) {
+				return;
+			}
+
+			int stopSoc = this.config.batteryPrioritySoc();
+			int resumeSoc = this.config.batteryPriorityResumeSoc();
+			if (stopSoc < 0 || stopSoc > 100 || resumeSoc < 0 || resumeSoc > 100 || resumeSoc >= stopSoc) {
+				this.logWarn(this.log, "Ungueltige Battery-Priority-SoC-Konfiguration: stop="
+						+ stopSoc + ", resume=" + resumeSoc);
+				return;
+			}
+
+			// Hysterese nur fuer die normale BALANCING-Batterieprioritaet.
+			if (this.batteryPriorityActive) {
+				if (soc >= stopSoc) {
+					this.batteryPriorityActive = false;
+				}
+			} else if (soc <= resumeSoc) {
+				this.batteryPriorityActive = true;
+			}
+
+			final int residualPower;
+			switch (state) {
+			case DELAY_CHARGE:
+				// OpenEMS will die Hausbatterie bewusst nicht aus PV laden.
+				residualPower = 0;
+				break;
+
+			case LIMIT_CHARGE:
+				// Exakt die von OpenEMS berechnete Ladegrenze reservieren.
+				Integer limit = this.touController.getLimitChargePower().get();
+				if (limit == null) {
+					// Keinen alten LIMIT_CHARGE-Wert weiterverwenden, wenn OpenEMS
+					// aktuell keinen berechnen kann.
+					residualPower = 0;
+				} else {
+					residualPower = Math.max(0, Math.min(limit, this.config.defaultMaxPower()));
+				}
+				break;
+
+			case BALANCING:
+				// Unterhalb der konfigurierten SoC-Grenze soll OpenEMS die Batterie
+				// mit voller erlaubter Leistung laden duerfen. Oberhalb der Grenze
+				// darf evcc den gesamten PV-Ueberschuss verwenden.
+				residualPower = this.batteryPriorityActive ? this.config.defaultMaxPower() : 0;
+				break;
+
+			default:
+				// Fuer CHARGE_GRID, DISCHARGE_* usw. keine PV-Leistung kuenstlich
+				// fuer die Batterie reservieren.
+				residualPower = 0;
+				break;
+			}
+
+			if (Integer.valueOf(residualPower).equals(this.lastResidualPower)) {
+				return;
+			}
+
+			this.postEvccResidualPower(residualPower);
+			this.lastResidualPower = residualPower;
+			this.logInfo(this.log, "ToU scheduled=" + state + ", SoC=" + soc
+					+ " %, batteryPriority=" + this.batteryPriorityActive
+					+ " -> evcc residualPower=" + residualPower + " W");
+
+		} catch (Exception e) {
+			this.logWarn(this.log, "evcc residualPower konnte nicht gesetzt werden: " + e.getMessage());
+		}
+	}
+
+	private void postEvccResidualPower(int value) throws Exception {
+		var request = HttpRequest.newBuilder()
+				.uri(URI.create("http://" + this.config.evccHost() + "/api/residualpower/" + value))
+				.timeout(Duration.ofSeconds(5))
+				.POST(HttpRequest.BodyPublishers.noBody())
+				.build();
+		var response = this.httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+		if (response.statusCode() < 200 || response.statusCode() >= 300) {
+			throw new Exception("POST /api/residualpower/" + value + " -> HTTP "
+					+ response.statusCode() + ": " + response.body());
+		}
+	}
+
+	private void postEvccSoc(String endpoint, int value) throws Exception {
+		var request = HttpRequest.newBuilder()
+				.uri(URI.create("http://" + this.config.evccHost() + "/api/" + endpoint + "/" + value))
+				.timeout(Duration.ofSeconds(5))
+				.POST(HttpRequest.BodyPublishers.noBody())
+				.build();
+		var response = this.httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+		if (response.statusCode() < 200 || response.statusCode() >= 300)
+			throw new Exception("POST /api/" + endpoint + "/" + value + " -> HTTP " + response.statusCode() + ": " + response.body());
 	}
 
 	/**

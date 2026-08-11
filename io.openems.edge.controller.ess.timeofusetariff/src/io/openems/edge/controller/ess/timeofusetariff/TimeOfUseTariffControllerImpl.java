@@ -6,6 +6,7 @@ import static io.openems.edge.controller.ess.timeofusetariff.Mode.OFF;
 import static io.openems.edge.controller.ess.timeofusetariff.StateMachine.CHARGE_GRID;
 import static io.openems.edge.controller.ess.timeofusetariff.StateMachine.DELAY_DISCHARGE;
 import static io.openems.edge.controller.ess.timeofusetariff.Utils.calculateApplyMode;
+import static io.openems.edge.controller.ess.timeofusetariff.Utils.calculateLimitChargePower;
 import static io.openems.edge.energy.api.Version.V2_ENERGY_SCHEDULABLE;
 import static io.openems.edge.energy.api.handler.RescheduleMode.OPTIMIZE_CURRENT_PERIOD;
 import static org.osgi.service.component.annotations.ReferenceCardinality.MANDATORY;
@@ -261,6 +262,29 @@ public class TimeOfUseTariffControllerImpl extends AbstractOpenemsComponent impl
 				-> new ApplyMode(StateMachine.BALANCING, null);
 			};
 		};
+
+		// Preserve the state originally planned by the EnergyScheduler.
+		// Unlike StateMachine/actualMode this is not affected by runtime
+		// post-processing (e.g. LIMIT_CHARGE -> BALANCING).
+		if (version == V2_ENERGY_SCHEDULABLE //
+				&& this.config.mode() == Mode.AUTOMATIC //
+				&& currentPeriod != null) {
+			final var scheduledState = currentPeriod.mode();
+			this._setScheduledState(scheduledState);
+
+			// Expose exactly the same LIMIT_CHARGE power that calculateApplyMode()
+			// uses internally. It is positive in W. DELAY_CHARGE explicitly means
+			// zero charge power. For all other scheduled states it is undefined.
+			switch (scheduledState) {
+			case LIMIT_CHARGE -> this._setLimitChargePower(
+					calculateLimitChargePower(this.ess, currentPeriod.coc(), clock));
+			case DELAY_CHARGE -> this._setLimitChargePower(0);
+			default -> this._setLimitChargePower(null);
+			}
+		} else {
+			this._setScheduledState(am.actualMode());
+			this._setLimitChargePower(null);
+		}
 
 		// Update Channels
 		this._setStateMachine(am.actualMode());

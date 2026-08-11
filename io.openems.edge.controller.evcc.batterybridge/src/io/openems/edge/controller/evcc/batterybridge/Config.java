@@ -38,5 +38,29 @@ import org.osgi.service.metatype.annotations.ObjectClassDefinition;
 			+ "entsprechen.")
 	int defaultMaxPower() default 10000;
 
+
+	@AttributeDefinition(name = "Battery Priority SoC [%]", description = ""
+			+ "Bis zu diesem SoC wird im BALANCING die maximale Batterieladeleistung "
+			+ "gegenueber evcc reserviert. Bei Erreichen der Schwelle wird residualPower "
+			+ "auf 0 W gesetzt. Typisch: Sommer 80 %, Winter 100 %.")
+	int batteryPrioritySoc() default 80;
+
+	@AttributeDefinition(name = "Battery Priority Resume SoC [%]", description = ""
+			+ "Hysterese: Unterhalb dieses SoC wird die Batterieprioritaet nach Erreichen "
+			+ "der Battery Priority SoC wieder aktiviert. Muss kleiner als Battery Priority SoC sein.")
+	int batteryPriorityResumeSoc() default 78;
+
+	@AttributeDefinition(name = "Priority SoC (Delay/Limit Charge) [%]")
+	int touPrioritySoc() default 20;
+
+	@AttributeDefinition(name = "Buffer SoC (Delay/Limit Charge) [%]", description = "Muss groesser als Priority SoC sein.")
+	int touBufferSoc() default 30;
+
+	@AttributeDefinition(name = "Priority SoC (Normalbetrieb) [%]")
+	int normalPrioritySoc() default 85;
+
+	@AttributeDefinition(name = "Buffer SoC (Normalbetrieb) [%]", description = "Muss groesser als Priority SoC sein.")
+	int normalBufferSoc() default 95;
+
 	String webconsole_configurationFactory_nameHint() default "Controller EVCC Battery Bridge [{id}]";
 }

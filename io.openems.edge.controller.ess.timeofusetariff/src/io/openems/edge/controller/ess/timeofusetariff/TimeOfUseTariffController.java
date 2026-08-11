@@ -21,6 +21,15 @@ public interface TimeOfUseTariffController extends Controller, EnergySchedulable
 				.persistencePriority(PersistencePriority.HIGH) //
 				.text("Current state of the Controller")),
 
+		SCHEDULED_STATE(Doc.of(StateMachine.values()) //
+				.persistencePriority(PersistencePriority.HIGH) //
+				.text("Scheduled state of the Controller before runtime post-processing")),
+
+		LIMIT_CHARGE_POWER(Doc.of(OpenemsType.INTEGER) //
+				.unit(Unit.WATT) //
+				.persistencePriority(PersistencePriority.HIGH) //
+				.text("Maximum ESS charge power calculated for scheduled LIMIT_CHARGE")),
+
 		QUARTERLY_PRICES(Doc.of(OpenemsType.DOUBLE) //
 				.unit(Unit.MONEY_PER_MEGAWATT_HOUR) //
 				.text("Price for buying electricity from the grid in the current quarter-hour")//
@@ -105,5 +114,52 @@ public interface TimeOfUseTariffController extends Controller, EnergySchedulable
 	 */
 	public default void _setStateMachine(StateMachine value) {
 		this.getStateMachineChannel().setNextValue(value);
+	}
+
+	/**
+ * Gets the scheduled state before runtime post-processing.
+ *
+ * @return the scheduled {@link StateMachine}
+ */
+	public default StateMachine getScheduledState() {
+		return this.getScheduledStateChannel().value().asEnum();
+	}
+
+	public default Channel<StateMachine> getScheduledStateChannel() {
+		return this.channel(ChannelId.SCHEDULED_STATE);
+	}
+
+	public default void _setScheduledState(StateMachine value) {
+		this.getScheduledStateChannel().setNextValue(value);
+	}
+
+
+	/**
+	 * Gets the Channel for {@link ChannelId#LIMIT_CHARGE_POWER}.
+	 *
+	 * @return the Channel
+	 */
+	public default Channel<Integer> getLimitChargePowerChannel() {
+		return this.channel(ChannelId.LIMIT_CHARGE_POWER);
+	}
+
+	/**
+	 * Gets the calculated limit charge power.
+	 *
+	 * @return the Channel {@link Value}; positive power in W, zero for
+	 *         DELAY_CHARGE, undefined for other scheduled states
+	 */
+	public default Value<Integer> getLimitChargePower() {
+		return this.getLimitChargePowerChannel().value();
+	}
+
+	/**
+	 * Internal method to set the 'nextValue' on
+	 * {@link ChannelId#LIMIT_CHARGE_POWER}.
+	 *
+	 * @param value calculated limit charge power in W
+	 */
+	public default void _setLimitChargePower(Integer value) {
+		this.getLimitChargePowerChannel().setNextValue(value);
 	}
 }

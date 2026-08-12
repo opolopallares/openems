@@ -50,6 +50,12 @@ import org.osgi.service.metatype.annotations.ObjectClassDefinition;
 			+ "der Battery Priority SoC wieder aktiviert. Muss kleiner als Battery Priority SoC sein.")
 	int batteryPriorityResumeSoc() default 78;
 
+
+	@AttributeDefinition(name = "Limit Charge Headroom [W]", description = ""
+			+ "Zusätzliche Reserve auf LimitChargePower, um ein Pendeln zwischen "
+			+ "LIMIT_CHARGE und BALANCING an der Umschaltkante zu vermeiden.")
+	int limitChargeHeadroom() default 100;
+
 	@AttributeDefinition(name = "Priority SoC (Delay/Limit Charge) [%]")
 	int touPrioritySoc() default 20;
 

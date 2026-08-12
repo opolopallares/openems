@@ -274,14 +274,17 @@ public class ControllerEvccBatteryBridgeImpl extends AbstractOpenemsComponent
 				break;
 
 			case LIMIT_CHARGE:
-				// Exakt die von OpenEMS berechnete Ladegrenze reservieren.
+				// OpenEMS' berechnete Ladegrenze plus kleine Reserve, damit der
+				// Regler nicht auf der Umschaltkante LIMIT_CHARGE/BALANCING pendelt.
 				Integer limit = this.touController.getLimitChargePower().get();
 				if (limit == null) {
 					// Keinen alten LIMIT_CHARGE-Wert weiterverwenden, wenn OpenEMS
 					// aktuell keinen berechnen kann.
 					residualPower = 0;
 				} else {
-					residualPower = Math.max(0, Math.min(limit, this.config.defaultMaxPower()));
+					int headroom = Math.max(0, this.config.limitChargeHeadroom());
+					residualPower = Math.max(0,
+							Math.min(limit + headroom, this.config.defaultMaxPower()));
 				}
 				break;
 

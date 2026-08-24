@@ -319,7 +319,7 @@ public class EvcsOpenWbImpl extends AbstractOpenemsComponent
 
 	@Override
 	public MeterType getMeterType() {
-		return MeterType.CONSUMPTION_METERED;
+		return MeterType.MANAGED_CONSUMPTION_METERED;
 	}
 
 	@Override

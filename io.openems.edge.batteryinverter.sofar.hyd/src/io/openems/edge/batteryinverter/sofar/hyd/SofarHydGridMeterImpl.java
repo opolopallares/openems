@@ -22,6 +22,7 @@ import io.openems.edge.bridge.modbus.api.AbstractOpenemsModbusComponent;
 import io.openems.edge.bridge.modbus.api.BridgeModbus;
 import io.openems.edge.bridge.modbus.api.ModbusComponent;
 import io.openems.edge.bridge.modbus.api.ModbusProtocol;
+import io.openems.edge.bridge.modbus.api.element.DummyRegisterElement;
 import io.openems.edge.bridge.modbus.api.element.SignedWordElement;
 import io.openems.edge.bridge.modbus.api.element.UnsignedDoublewordElement;
 import io.openems.edge.bridge.modbus.api.element.UnsignedWordElement;
@@ -72,6 +73,9 @@ public class SofarHydGridMeterImpl extends AbstractOpenemsModbusComponent
 		implements ElectricityMeter, ModbusComponent, OpenemsComponent {
 
 	/** Total PCC active power, int16, Einheit 10 W (0.01 kW). */
+	/** Grid frequency, uint16, Einheit 0.01 Hz. */
+	private static final int REG_GRID_FREQUENCY = 0x0484;
+
 	private static final int REG_ACTIVE_POWER_PCC = 0x0488;
 
 	/** Energy Purchase Total (Netzbezug kumuliert), uint32, Einheit 0.1 kWh. */
@@ -125,11 +129,15 @@ public class SofarHydGridMeterImpl extends AbstractOpenemsModbusComponent
 	@Override
 	protected ModbusProtocol defineModbusProtocol() {
 		return new ModbusProtocol(this, //
-				new FC3ReadRegistersTask(REG_ACTIVE_POWER_PCC, Priority.HIGH, //
+				new FC3ReadRegistersTask(REG_GRID_FREQUENCY, Priority.HIGH, //
+						m(ElectricityMeter.ChannelId.FREQUENCY, //
+								new UnsignedWordElement(REG_GRID_FREQUENCY), SCALE_FACTOR_1), //
+						new DummyRegisterElement(0x0485, 0x0487), //
 						m(ElectricityMeter.ChannelId.ACTIVE_POWER, //
 								new SignedWordElement(REG_ACTIVE_POWER_PCC), //
 								SCALE_FACTOR_1_AND_INVERT_IF_TRUE(this.config.invert())) //
 				), //
+
 				// Energiezaehler fuer evcc-Kompatibilitaet (0.1 kWh -> Wh = x100).
 				new FC3ReadRegistersTask(REG_ENERGY_PURCHASE_TOTAL, Priority.LOW, //
 						m(ElectricityMeter.ChannelId.ACTIVE_CONSUMPTION_ENERGY, //

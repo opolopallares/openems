@@ -505,19 +505,17 @@ public class TypeUtils {
 	}
 
 	/**
-	 * Safely multiply {@link Double}s.
+	 * Safely multiply Doubles.
 	 *
-	 * @param firstFactor    first factor of the multiplication
-	 * @param furtherFactors further factors of the multiplication
-	 * @return the result, possibly null if the first factor is null
+	 * @param factors the factors of the multiplication
+	 * @return the result, possibly null if all factors are null
 	 */
-	public static Double multiply(Double firstFactor, Double... furtherFactors) {
-		if (firstFactor == null) {
-			return null;
-		}
-		double result = firstFactor;
-		for (Double factor : furtherFactors) {
-			if (factor != null) {
+	public static Double multiply(Double... factors) {
+		Double result = null;
+		for (Double factor : factors) {
+			if (result == null) {
+				result = factor;
+			} else if (factor != null) {
 				result *= factor;
 			}
 		}
@@ -743,54 +741,6 @@ public class TypeUtils {
 			return nullableValue;
 		}
 		return alternativeValue;
-	}
-
-	/**
-	 * Fits a value within a lower and upper boundary.
-	 *
-	 * @param lowLimit  the long lower boundary
-	 * @param highLimit the long upper boundary
-	 * @param value     the long actual value
-	 * @return the adjusted long value
-	 */
-	public static long fitWithin(long lowLimit, long highLimit, long value) {
-		if (lowLimit > highLimit) {
-			throw new IllegalArgumentException("lowLimit must be <= highLimit");
-		}
-		return Math.max(lowLimit, //
-				Math.min(highLimit, value));
-	}
-
-	/**
-	 * Fits a value within a lower and upper boundary.
-	 *
-	 * @param lowLimit  the double lower boundary
-	 * @param highLimit the double upper boundary
-	 * @param value     the double actual value
-	 * @return the adjusted double value
-	 */
-	public static double fitWithin(double lowLimit, double highLimit, double value) {
-		if (lowLimit > highLimit) {
-			throw new IllegalArgumentException("lowLimit must be <= highLimit");
-		}
-		return Math.max(lowLimit, //
-				Math.min(highLimit, value));
-	}
-
-	/**
-	 * Fits a value within a lower and upper boundary.
-	 *
-	 * @param lowLimit  the float lower boundary
-	 * @param highLimit the float upper boundary
-	 * @param value     the float actual value
-	 * @return the adjusted float value
-	 */
-	public static float fitWithin(float lowLimit, float highLimit, float value) {
-		if (lowLimit > highLimit) {
-			throw new IllegalArgumentException("lowLimit must be <= highLimit");
-		}
-		return Math.max(lowLimit, //
-				Math.min(highLimit, value));
 	}
 
 	/**

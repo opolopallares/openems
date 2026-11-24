@@ -1,0 +1,41 @@
+package io.openems.edge.evse.chargepoint.zaptec;
+
+import io.openems.common.types.OpenemsType;
+import io.openems.edge.common.channel.Doc;
+import io.openems.edge.evse.api.chargepoint.EvseChargePoint;
+
+public interface EvseChargePointZaptec extends EvseChargePoint {
+
+    public enum ChannelId implements io.openems.edge.common.channel.ChannelId {
+
+        CHARGER_STATE(Doc.of(OpenemsType.INTEGER)),
+        CHARGE_POWER(Doc.of(OpenemsType.FLOAT)),
+        FINAL_STOP_ACTIVE(Doc.of(OpenemsType.BOOLEAN)),
+        PHASE_MODE(Doc.of(OpenemsType.INTEGER)),
+        MAX_CHARGE_CURRENT(Doc.of(OpenemsType.INTEGER)),
+        ASSIGNED_CURRENT(Doc.of(OpenemsType.INTEGER)),
+        API_CONNECTED(Doc.of(OpenemsType.BOOLEAN)),
+        TOKEN_VALID(Doc.of(OpenemsType.BOOLEAN)),
+        CONTROL_PILOT_CURRENT(Doc.of(OpenemsType.INTEGER)),
+        TEMPERATURE_MAX(Doc.of(OpenemsType.FLOAT)),
+        DIAGNOSTIC_INFO(Doc.of(OpenemsType.STRING)),
+        PHASE_SWITCH_PENDING(Doc.of(OpenemsType.BOOLEAN)),
+        PHASE_SWITCH_FAILED(Doc.of(OpenemsType.BOOLEAN)),
+        PHASE_SWITCH_AVAILABLE(Doc.of(OpenemsType.BOOLEAN)),
+        PHASE_SWITCH_REMAINING_SECONDS(Doc.of(OpenemsType.INTEGER)),
+        PHASE_SWITCH_BLOCKED_REASON(Doc.of(OpenemsType.STRING)),
+        RESUME_ATTEMPTS(Doc.of(OpenemsType.INTEGER)),
+        RESUME_FAILED(Doc.of(OpenemsType.BOOLEAN));
+
+        private final Doc doc;
+
+        private ChannelId(Doc doc) {
+            this.doc = doc;
+        }
+
+        @Override
+        public Doc doc() {
+            return this.doc;
+        }
+    }
+}

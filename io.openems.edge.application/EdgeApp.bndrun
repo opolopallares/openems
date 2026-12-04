@@ -157,6 +157,8 @@
 	bnd.identity;id='io.openems.edge.evse.chargepoint.keba',\
 	bnd.identity;id='io.openems.edge.evse.chargepoint.mennekes',\
 bnd.identity;id='io.openems.edge.evse.chargepoint.openwb',\
+    bnd.identity;id='io.openems.edge.evse.chargepoint.zaptec',\
+    bnd.identity;id='io.openems.edge.tibber.smartcharging',\
 	bnd.identity;id='io.openems.edge.evse.chargepoint.voltie',\
 	bnd.identity;id='io.openems.edge.evse.electricvehicle.generic',\
 	bnd.identity;id='io.openems.edge.fenecon.dess',\
@@ -385,7 +387,9 @@ bnd.identity;id='io.openems.edge.evse.chargepoint.openwb',\
 	io.openems.edge.evse.chargepoint.heidelberg;version=snapshot,\
 	io.openems.edge.evse.chargepoint.keba;version=snapshot,\
 	io.openems.edge.evse.chargepoint.mennekes;version=snapshot,\
-io.openems.edge.evse.chargepoint.openwb;version=snapshot,\
+	io.openems.edge.evse.chargepoint.openwb;version=snapshot,\
+	io.openems.edge.evse.chargepoint.zaptec;version=snapshot,\
+	io.openems.edge.tibber.smartcharging;version=snapshot,\
 	io.openems.edge.evse.chargepoint.voltie;version=snapshot,\
 	io.openems.edge.evse.electricvehicle.generic;version=snapshot,\
 	io.openems.edge.fenecon.dess;version=snapshot,\
@@ -545,5 +549,5 @@ io.openems.edge.evse.chargepoint.openwb;version=snapshot,\
 	org.owasp.encoder;version='[1.6.0,1.6.1)',\
 	reactive-streams;version='[1.0.4,1.0.5)',\
 	rrd4j;version='[3.10.0,3.10.1)',\
-	stax2-api;version='[4.3.0,4.3.1)',\
+	stax2-api;version='[4.3.0,4.3.1)'
 

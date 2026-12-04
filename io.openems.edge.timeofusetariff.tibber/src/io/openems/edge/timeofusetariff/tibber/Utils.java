@@ -137,7 +137,11 @@ public class Utils {
 		// Price info for today and tomorrow.
 		var today = getAsJsonArray(priceInfo, "today");
 		var tomorrow = getAsJsonArray(priceInfo, "tomorrow");
-
+		// Reject empty price responses to preserve previously cached prices.
+		if (today.size() == 0 && tomorrow.size() == 0) {
+			throw new OpenemsException(
+					"Tibber returned no prices for today or tomorrow");
+		}
 		// Adding to an array to avoid individual variables for individual for loops.
 		JsonArray[] days = { today, tomorrow };
 

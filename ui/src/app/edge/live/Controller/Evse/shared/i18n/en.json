@@ -15,7 +15,11 @@
                 "LABEL": "State",
                 "PHASE_SWITCH": "Manual Phaseswitch",
                 "PHASE_SWITCH_TO_SINGLE_PHASE": "Switch to 1-phase",
-                "PHASE_SWITCH_TO_THREE_PHASE": "Switch to 3-phase"
+                "PHASE_SWITCH_TO_THREE_PHASE": "Switch to 3-phase",
+                "NOT_READY": "Not ready to charge",
+                "CHARGE_RESUMING": "Resuming charging",
+                "CHARGE_PAUSED": "Charging paused",
+                "CHARGE_DISABLED": "Charging disabled"
             },
             "VEHICLES": "App Center Vehicles"
         },
@@ -54,7 +58,6 @@
                 "DESCRIPTION": "Specifies a fixed charging mode between two times.",
                 "TITLE": "Manual"
             },
-
             "MISSING_BATTERY_CAPACITY": "The configured vehicle battery capacity is unavailable or invalid.",
             "MISSING_SESSION_ENERGY": "The charging amount is invalid or missing. Please correct your entry.",
             "MODE": "Charging mode",

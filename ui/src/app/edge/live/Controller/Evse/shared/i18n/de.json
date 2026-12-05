@@ -15,7 +15,11 @@
                 "LABEL": "Status",
                 "PHASE_SWITCH": "Manuelles Phasenwechseln",
                 "PHASE_SWITCH_TO_SINGLE_PHASE": "Wechsel auf 1-phasig",
-                "PHASE_SWITCH_TO_THREE_PHASE": "Wechsel auf 3-phasig"
+                "PHASE_SWITCH_TO_THREE_PHASE": "Wechsel auf 3-phasig",
+                "NOT_READY": "Nicht ladebereit",
+                "CHARGE_RESUMING": "Ladevorgang wird fortgesetzt",
+                "CHARGE_PAUSED": "Ladevorgang pausiert",
+                "CHARGE_DISABLED": "Laden deaktiviert"
             },
             "VEHICLES": "App Center Fahrzeuge"
         },
@@ -54,7 +58,6 @@
                 "DESCRIPTION": "Gibt einen festen Lademodus zwischen zwei Zeitpunkten vor.",
                 "TITLE": "Manuell"
             },
-
             "MISSING_BATTERY_CAPACITY": "Die konfigurierte Fahrzeugbatteriekapazität ist nicht verfügbar oder ungültig.",
             "MISSING_SESSION_ENERGY": "Die Lademenge ist ungültig oder fehlt. Bitte korrigieren Sie die Eingabe.",
             "MODE": "Lademodus",

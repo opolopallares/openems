@@ -15,3 +15,5 @@ Bundle-Version: 1.0.0.${tstamp}
 
 -testpath: \
         ${testpath}
+
+Export-Package: io.openems.edge.evse.chargepoint.zaptec

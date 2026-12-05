@@ -27,6 +27,7 @@ import com.google.gson.JsonParser;
 import io.openems.common.bridge.http.api.BridgeHttp;
 import io.openems.common.bridge.http.api.BridgeHttpFactory;
 import io.openems.edge.common.component.AbstractOpenemsComponent;
+import io.openems.edge.common.channel.BooleanWriteChannel;
 import io.openems.edge.common.component.OpenemsComponent;
 import io.openems.edge.common.event.EdgeEventConstants;
 import io.openems.edge.evse.api.chargepoint.Profile.ChargePointAbilities;
@@ -57,6 +58,7 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
     private volatile int chargerState = -1;
     private volatile long lastSuccessfulPoll;
     private boolean writePending;
+    private volatile boolean externalControlActive;
     private int phaseMode = -1;
     private int phaseTarget = -1;
     private long phaseDeadline;
@@ -82,12 +84,17 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                 ElectricityMeter.ChannelId.values(),
                 EvseChargePoint.ChannelId.values(),
                 EvseChargePointZaptec.ChannelId.values());
+        BooleanWriteChannel external = this.channel(EvseChargePointZaptec.ChannelId.SET_EXTERNAL_CONTROL_ACTIVE);
+        external.onSetNextWrite(value -> {
+            if (value != null) this.setExternalControlActive(value);
+        });
     }
 
     @Activate
     private void activate(ComponentContext context, Config config) {
         super.activate(context, config.id(), config.alias(), config.enabled());
         this.config = config;
+        this.externalControlActive = config.startWithExternalControl();
         this.httpBridge = this.httpBridgeFactory.get();
         this.api = new ZaptecApiClient(
                 this.httpBridge,
@@ -115,6 +122,8 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
         }
 
         this.updatePhaseDiagnostics();
+        this.channel(EvseChargePointZaptec.ChannelId.EXTERNAL_CONTROL_ACTIVE).setNextValue(this.externalControlActive);
+        this.channel(EvseChargePointZaptec.ChannelId.CONTROL_QUIESCENT).setNextValue(this.isControlQuiescent());
         long now = System.currentTimeMillis();
         if (this.requestPending
                 || now - this.lastPoll
@@ -460,7 +469,21 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
     }
 
     @Override
+    public synchronized void setExternalControlActive(boolean active) {
+        if (this.externalControlActive == active) return;
+        this.externalControlActive = active;
+        this.lastAcceptedCurrent = null;
+        this.currentAcceptedAt = 0;
+        LOG.info("Zaptec external control active: {}", active);
+    }
+
+    @Override
+    public synchronized boolean isControlQuiescent() {
+        return this.externalControlActive && !this.writePending && this.phaseTarget == -1;
+    }
+
+    @Override
     public boolean isReadOnly() {
-        return this.config == null || this.config.readOnly() || this.config.maxCurrent() < 6;
+        return this.externalControlActive || this.config == null || this.config.readOnly() || this.config.maxCurrent() < 6;
     }
 }

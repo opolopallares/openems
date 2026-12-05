@@ -1,13 +1,21 @@
 package io.openems.edge.evse.chargepoint.zaptec;
 
 import io.openems.common.types.OpenemsType;
+import io.openems.common.channel.AccessMode;
 import io.openems.edge.common.channel.Doc;
 import io.openems.edge.evse.api.chargepoint.EvseChargePoint;
 
 public interface EvseChargePointZaptec extends EvseChargePoint {
 
+    void setExternalControlActive(boolean active);
+
+    boolean isControlQuiescent();
+
     public enum ChannelId implements io.openems.edge.common.channel.ChannelId {
 
+        EXTERNAL_CONTROL_ACTIVE(Doc.of(OpenemsType.BOOLEAN)),
+        CONTROL_QUIESCENT(Doc.of(OpenemsType.BOOLEAN)),
+        SET_EXTERNAL_CONTROL_ACTIVE(Doc.of(OpenemsType.BOOLEAN).accessMode(AccessMode.WRITE_ONLY)),
         CHARGER_STATE(Doc.of(OpenemsType.INTEGER)),
         CHARGE_POWER(Doc.of(OpenemsType.FLOAT)),
         FINAL_STOP_ACTIVE(Doc.of(OpenemsType.BOOLEAN)),

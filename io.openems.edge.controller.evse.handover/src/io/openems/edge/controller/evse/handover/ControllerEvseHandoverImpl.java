@@ -1,0 +1,141 @@
+package io.openems.edge.controller.evse.handover;
+
+import java.util.concurrent.CompletableFuture;
+import org.osgi.service.component.ComponentContext;
+import org.osgi.service.component.annotations.*;
+import org.osgi.service.metatype.annotations.Designate;
+import io.openems.common.exceptions.OpenemsError.OpenemsNamedException;
+import io.openems.edge.common.component.*;
+import io.openems.edge.controller.evse.single.EvseSingleState;
+import io.openems.edge.common.sum.Sum;
+import io.openems.edge.common.type.Phase.SingleOrAllPhase;
+import io.openems.edge.controller.api.Controller;
+import io.openems.edge.controller.evse.single.ControllerEvseSingle;
+import io.openems.edge.controller.evse.single.Mode;
+import io.openems.edge.ess.api.ManagedSymmetricEss;
+import io.openems.edge.ess.api.HybridEss;
+import io.openems.edge.ess.power.api.Pwr;
+import io.openems.edge.ess.power.api.Relationship;
+import io.openems.edge.evse.chargepoint.zaptec.EvseChargePointZaptec;
+import io.openems.edge.tibber.smartcharging.TibberSmartCharging;
+
+@Designate(ocd=Config.class, factory=true)
+@Component(name="Controller.Evse.Handover", immediate=true, configurationPolicy=ConfigurationPolicy.REQUIRE)
+public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent implements ControllerEvseHandover, Controller, OpenemsComponent {
+ private enum State { START, TIBBER, TAKEOVER, OPENEMS, RETURN, FAULT }
+ @Reference private ComponentManager componentManager;
+ @Reference private Sum sum;
+ private Config config;
+ private EvseChargePointZaptec zaptec;
+ private State state=State.START;
+ private long stateSince, highSince=-1, lowSince=-1, idleSince=-1, retryAt;
+ private CompletableFuture<Void> pending;
+ private boolean blocked=false;
+ private long pendingSince;
+ private boolean pendingTimedOut;
+ private String reason="Startup";
+ public ControllerEvseHandoverImpl() { super(OpenemsComponent.ChannelId.values(), Controller.ChannelId.values(), ControllerEvseHandover.ChannelId.values()); }
+ @Activate private void activate(ComponentContext context, Config config) {
+  this.config=config;
+  super.activate(context,config.id(),config.alias(),config.enabled());
+ }
+ @Override @Deactivate protected synchronized void deactivate() {
+  if (this.zaptec!=null) this.zaptec.setExternalControlActive(true);
+  super.deactivate();
+ }
+ private void transition(State next,long now,String why) { if(state!=next){state=next;stateSince=now;} reason=why; }
+ private void publish(ControllerEvseHandover.ChannelId id,Object value){this.channel(id).setNextValue(value);}
+ private static long elapsed(long now,long since){return since<0?0:now-since;}
+ @Override public synchronized void run() throws OpenemsNamedException {
+  if(!isEnabled()) return;
+  long now=System.nanoTime()/1_000_000L;
+  if(stateSince==0) stateSince=now;
+  try {
+  zaptec=componentManager.getComponent(config.zaptec_id());
+  // Default to passive before resolving other dependencies, except established local ownership.
+  if(state!=State.OPENEMS) zaptec.setExternalControlActive(true);
+   TibberSmartCharging tibber=componentManager.getComponent(config.tibber_id());
+   ControllerEvseSingle evse=componentManager.getComponent(config.evse_id());
+   ManagedSymmetricEss ess=componentManager.getComponent(config.ess_id());
+   String status=(String)tibber.channel(TibberSmartCharging.ChannelId.SMART_CHARGING_STATUS).value().get();
+   Boolean comm=(Boolean)tibber.channel(TibberSmartCharging.ChannelId.COMMUNICATION_FAILED).value().get();
+   String charging=(String)tibber.channel(TibberSmartCharging.ChannelId.CHARGING_STATUS).value().get();
+   Boolean api=(Boolean)zaptec.channel(EvseChargePointZaptec.ChannelId.API_CONNECTED).value().get();
+   Integer power=zaptec.getActivePower().get();
+   Integer grid=sum.getGridActivePower().get();
+   Integer battery=ess instanceof HybridEss h?h.getDcDischargePower().get():ess.getActivePower().get();
+   Integer surplus=power==null||grid==null||battery==null?null:power-grid-battery;
+   publish(ControllerEvseHandover.ChannelId.AVAILABLE_PV_SURPLUS,surplus);
+   var params=evse.getParams();
+   Mode base=params.mode();
+   String actual=evse.channel(ControllerEvseSingle.ChannelId.ACTUAL_MODE).value().asOptionString();
+   boolean healthy=tibber.isEnabled() && Boolean.FALSE.equals(comm) && ("on".equals(status)||"off".equals(status)||"suspended".equals(status));
+   boolean valid=healthy && Boolean.TRUE.equals(api) && power!=null && evse.isEnabled() && zaptec.isEnabled() && ess.isEnabled() && config.takeoverPower()>config.releasePower() && config.releasePower()>=0 && config.timeoutSeconds()>0;
+   boolean measuredCharging=power!=null && power>config.chargingThreshold();
+   boolean connected=params.combinedAbilities().chargePointAbilities().isEvConnected();
+   boolean externalCharging=measuredCharging || (healthy && connected && "charging".equalsIgnoreCase(charging));
+   boolean high=surplus!=null&&surplus>=config.takeoverPower()&&!externalCharging&&connected;
+   boolean low=surplus==null||surplus<config.releasePower();
+   highSince=high?(highSince<0?now:highSince):-1;
+   lowSince=low?(lowSince<0?now:lowSince):-1;
+   boolean hybrid=config.mode()==OwnershipMode.HYBRID;
+   boolean wantLocal=config.mode()==OwnershipMode.OPENEMS || (hybrid && base==Mode.SURPLUS && ((state==State.OPENEMS||state==State.TAKEOVER)?!(elapsed(now,lowSince)>=config.releaseSeconds()*1000L && elapsed(now,stateSince)>=config.minimumOwnershipSeconds()*1000L):high&&elapsed(now,highSince)>=config.takeoverSeconds()*1000L));
+   if(pending!=null && pending.isDone()) {
+    if(pending.isCompletedExceptionally() || pending.isCancelled()) retryAt=now+15000;
+    else retryAt=now+2000; // Allow feedback to enter the process image.
+    pending=null;
+    pendingTimedOut=false;
+   }
+   if(pending!=null && elapsed(now,pendingSince)>=config.timeoutSeconds()*1000L) pendingTimedOut=true;
+   if(pendingTimedOut) { zaptec.setExternalControlActive(true); transition(State.FAULT,now,"Outstanding Tibber command timed out; waiting for completion"); }
+   else if(!valid || (hybrid&&base!=Mode.SURPLUS)) { zaptec.setExternalControlActive(true); transition(State.FAULT,now,"Invalid feedback or Hybrid requires native SURPLUS"); }
+   else if(state==State.OPENEMS && (!wantLocal||!"off".equals(status))) { zaptec.setExternalControlActive(true); transition(State.RETURN,now,"Release local control"); }
+   else if(state!=State.OPENEMS) {
+    if(pending!=null) { reason="Waiting for outstanding command"; }
+    else {
+     State target=wantLocal?State.TAKEOVER:State.RETURN;
+     if(state!=target && !(state==State.TIBBER&&!wantLocal)) transition(target,now,"Reconciling ownership");
+     if((state==State.TAKEOVER||state==State.RETURN)&&elapsed(now,stateSince)>config.timeoutSeconds()*1000L) { transition(State.FAULT,now,"Handover timeout"); retryAt=now+15000; }
+     else if(zaptec.isControlQuiescent()&&pending==null&&now>=retryAt) {
+      if(wantLocal) {
+       if("off".equals(status)) { transition(State.OPENEMS,now,"Tibber off confirmed"); }
+       else { pendingSince=now; pending=tibber.setSmartChargingEnabled(false); }
+      } else if("on".equals(status)) transition(State.TIBBER,now,"Tibber on confirmed");
+      else if("suspended".equals(status)) { pendingSince=now; pending=tibber.resumeSmartCharging(); }
+      else { pendingSince=now; pending=tibber.setSmartChargingEnabled(true); }
+     }
+    }
+   }
+   // Apply constraint before enabling local writes. MINIMUM can import grid power.
+   boolean local=state==State.OPENEMS;
+   var evState=params.state();
+   boolean finished=evState==EvseSingleState.FINISHED_EV_STOP
+       || evState==EvseSingleState.FINISHED_ENERGY_SESSION_LIMIT;
+   boolean starting=evState==EvseSingleState.CHARGE_RESUMING
+       || evState==EvseSingleState.CHARGING
+       || evState==EvseSingleState.PHASE_SWITCH_TO_THREE_PHASE
+       || evState==EvseSingleState.PHASE_SWITCH_TO_SINGLE_PHASE;
+   var lastEntry=params.history().getLastEntriesSince(
+       componentManager.getClock().instant().minusSeconds(10)).stream().findFirst().orElse(null);
+   boolean requested=lastEntry!=null && lastEntry.setPoint()>0 && lastEntry.isReadyForCharging();
+   boolean gridMode=measuredCharging && !"Zero".equalsIgnoreCase(actual)
+       ? "Force".equalsIgnoreCase(actual)||"Minimum".equalsIgnoreCase(actual)
+       : base==Mode.FORCE||base==Mode.MINIMUM;
+   boolean localCharging=measuredCharging || (connected && !finished && (starting || requested));
+   boolean lock=local ? gridMode && localCharging : externalCharging;
+   idleSince=lock?-1:(idleSince<0?now:idleSince);
+   blocked=lock||(blocked&&elapsed(now,idleSince)<config.batteryReleaseSeconds()*1000L);
+   if(blocked) ess.addPowerConstraintAndValidate("EVSE Handover: max discharge",SingleOrAllPhase.ALL,Pwr.ACTIVE,Relationship.LESS_OR_EQUALS,0);
+   if(local) zaptec.setExternalControlActive(false);
+   publish(ControllerEvseHandover.ChannelId.ACTIVE_OWNER,local?"OPENEMS":state==State.TIBBER?"TIBBER":"NONE");
+   publish(ControllerEvseHandover.ChannelId.HANDOVER_STATE,state.name()); publish(ControllerEvseHandover.ChannelId.HANDOVER_REASON,reason);
+   publish(ControllerEvseHandover.ChannelId.ESS_DISCHARGE_BLOCKED,blocked); publish(ControllerEvseHandover.ChannelId.HANDOVER_FAILED,state==State.FAULT);
+  } catch(OpenemsNamedException|RuntimeException e) {
+   if(zaptec!=null) zaptec.setExternalControlActive(true); transition(State.FAULT,now,"Dependency or constraint error");
+   publish(ControllerEvseHandover.ChannelId.HANDOVER_STATE,state.name());
+   publish(ControllerEvseHandover.ChannelId.HANDOVER_REASON,reason);
+   publish(ControllerEvseHandover.ChannelId.HANDOVER_FAILED,true); publish(ControllerEvseHandover.ChannelId.ACTIVE_OWNER,"NONE");
+   throw e;
+  }
+ }
+}

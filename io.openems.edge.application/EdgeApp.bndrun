@@ -161,6 +161,7 @@
 bnd.identity;id='io.openems.edge.evse.chargepoint.openwb',\
     bnd.identity;id='io.openems.edge.evse.chargepoint.zaptec',\
     bnd.identity;id='io.openems.edge.tibber.smartcharging',\
+    bnd.identity;id='io.openems.edge.controller.evse.handover',\
 	bnd.identity;id='io.openems.edge.evse.chargepoint.voltie',\
 	bnd.identity;id='io.openems.edge.evse.electricvehicle.generic',\
 	bnd.identity;id='io.openems.edge.fenecon.dess',\
@@ -395,6 +396,7 @@ bnd.identity;id='io.openems.edge.evse.chargepoint.openwb',\
 	io.openems.edge.evse.chargepoint.openwb;version=snapshot,\
 	io.openems.edge.evse.chargepoint.zaptec;version=snapshot,\
 	io.openems.edge.tibber.smartcharging;version=snapshot,\
+	io.openems.edge.controller.evse.handover;version=snapshot,\
 	io.openems.edge.evse.chargepoint.voltie;version=snapshot,\
 	io.openems.edge.evse.electricvehicle.generic;version=snapshot,\
 	io.openems.edge.fenecon.dess;version=snapshot,\

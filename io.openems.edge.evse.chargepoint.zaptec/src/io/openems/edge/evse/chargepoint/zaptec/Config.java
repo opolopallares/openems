@@ -23,6 +23,9 @@ public @interface Config {
     @AttributeDefinition(name = "Read-only")
     boolean readOnly() default true;
 
+    @AttributeDefinition(name = "Start with external control", description = "Block local writes on activation until explicitly released")
+    boolean startWithExternalControl() default false;
+
     @AttributeDefinition(name = "Resume external charging stop", description = "Allow OpenEMS to resume a stopped charger when requesting positive current")
     boolean resumeExternalStop() default false;
 

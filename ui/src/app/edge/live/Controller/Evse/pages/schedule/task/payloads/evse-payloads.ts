@@ -142,7 +142,7 @@ export class EvsePayloadFactory extends PayloadFactory {
     }
 
     public areSmartEventsSupported(): boolean {
-        return this.edge != null && this.edge.isVersionAtLeast("2026.12.1");
+        return this.edge != null && this.edge.isVersionAtLeast("2026.12.0");
     }
 
     public override getPayloadInfos(injector: Injector): PayloadInfo[] {

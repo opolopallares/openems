@@ -1,6 +1,9 @@
 package io.openems.edge.controller.evse.handover;
 
 import java.util.concurrent.CompletableFuture;
+import io.openems.edge.energy.api.EnergySchedulable;
+import io.openems.edge.energy.api.handler.EshWithDifferentModes;
+import io.openems.edge.energy.api.handler.DifferentModes.Modes.JointModes.JointMode;
 import org.osgi.service.component.ComponentContext;
 import org.osgi.service.component.annotations.*;
 import org.osgi.service.metatype.annotations.Designate;
@@ -46,8 +49,49 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
  private void transition(State next,long now,String why) { if(state!=next){state=next;stateSince=now;} reason=why; }
  private void publish(ControllerEvseHandover.ChannelId id,Object value){this.channel(id).setNextValue(value);}
  private static long elapsed(long now,long since){return since<0?0:now-since;}
+ private boolean observeSchedule() {
+  String start=null;
+  Integer power=null;
+  Boolean requested=null;
+  String status="UNAVAILABLE";
+  try {
+   EnergySchedulable cluster=componentManager.getComponent(config.cluster_id());
+   if(cluster.isEnabled() && cluster.getEnergyScheduleHandler() instanceof EshWithDifferentModes<?, ?, ?> esh) {
+    var schedule=esh.getSchedule();
+    if(!schedule.isEmpty()) {
+     var now=componentManager.getClock().instant();
+     requested=false;
+     status="NO_GRID_CHARGE";
+     for(var entry:schedule.entrySet()) {
+      var period=entry.getValue();
+      var begin=entry.getKey().toInstant();
+      if(!begin.plus(period.duration().duration).isAfter(now)) continue;
+      if(!(period.mode() instanceof JointMode<?> joint)) continue;
+      var mode=joint.getMode(config.evse_id());
+      if(mode!=Mode.FORCE && mode!=Mode.MINIMUM) continue;
+      int wh=period.energyFlow().getManagedConsumption(config.evse_id());
+      if(wh<=0) continue;
+      start=entry.getKey().toString();
+      power=period.duration().convertEnergyToPower(wh);
+      requested=!begin.isAfter(now.plusSeconds(Math.max(0,config.scheduleLeadSeconds())));
+      status=requested?"DUE":"PLANNED";
+      break;
+     }
+    }
+   }
+  } catch(OpenemsNamedException|RuntimeException e) {
+   start=null; power=null; requested=null;
+   status="ERROR: "+e.getClass().getSimpleName();
+  }
+  publish(ControllerEvseHandover.ChannelId.NEXT_SCHEDULED_CHARGE,start);
+  publish(ControllerEvseHandover.ChannelId.SCHEDULED_CHARGE_POWER,power);
+  publish(ControllerEvseHandover.ChannelId.SCHEDULE_TAKEOVER_REQUESTED,requested);
+  publish(ControllerEvseHandover.ChannelId.SCHEDULE_OBSERVER_STATUS,status);
+  return Boolean.TRUE.equals(requested);
+ }
  @Override public synchronized void run() throws OpenemsNamedException {
   if(!isEnabled()) return;
+  boolean scheduleDue=observeSchedule();
   long now=System.nanoTime()/1_000_000L;
   if(stateSince==0) stateSince=now;
   try {
@@ -79,7 +123,16 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
    highSince=high?(highSince<0?now:highSince):-1;
    lowSince=low?(lowSince<0?now:lowSince):-1;
    boolean hybrid=config.mode()==OwnershipMode.HYBRID;
-   boolean wantLocal=config.mode()==OwnershipMode.OPENEMS || (hybrid && base==Mode.SURPLUS && ((state==State.OPENEMS||state==State.TAKEOVER)?!(elapsed(now,lowSince)>=config.releaseSeconds()*1000L && elapsed(now,stateSince)>=config.minimumOwnershipSeconds()*1000L):high&&elapsed(now,highSince)>=config.takeoverSeconds()*1000L));
+   boolean scheduleTakeover=hybrid && connected && scheduleDue;
+   boolean holdingLocal=state==State.OPENEMS || state==State.TAKEOVER;
+   boolean minimumOwnership=state==State.OPENEMS
+       && elapsed(now,stateSince)<config.minimumOwnershipSeconds()*1000L;
+   boolean pvTakeover=holdingLocal
+       ? lowSince<0 || elapsed(now,lowSince)<config.releaseSeconds()*1000L
+       : high && elapsed(now,highSince)>=config.takeoverSeconds()*1000L;
+   boolean wantLocal=config.mode()==OwnershipMode.OPENEMS
+       || (hybrid && base==Mode.SURPLUS && connected
+           && (scheduleTakeover || minimumOwnership || pvTakeover));
    if(pending!=null && pending.isDone()) {
     if(pending.isCompletedExceptionally() || pending.isCancelled()) retryAt=now+15000;
     else retryAt=now+2000; // Allow feedback to enter the process image.
@@ -122,7 +175,12 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
        ? "Force".equalsIgnoreCase(actual)||"Minimum".equalsIgnoreCase(actual)
        : base==Mode.FORCE||base==Mode.MINIMUM;
    boolean localCharging=measuredCharging || (connected && !finished && (starting || requested));
-   boolean lock=local ? gridMode && localCharging : externalCharging;
+   // A due schedule must block discharge before the first local write.
+   boolean scheduledGridLock=scheduleTakeover
+       && (state==State.TAKEOVER || state==State.OPENEMS);
+   boolean actualGridMode="Force".equalsIgnoreCase(actual)||"Minimum".equalsIgnoreCase(actual);
+   boolean lock=scheduledGridLock || (local
+       ? (gridMode || actualGridMode) && localCharging : externalCharging);
    idleSince=lock?-1:(idleSince<0?now:idleSince);
    blocked=lock||(blocked&&elapsed(now,idleSince)<config.batteryReleaseSeconds()*1000L);
    if(blocked) ess.addPowerConstraintAndValidate("EVSE Handover: max discharge",SingleOrAllPhase.ALL,Pwr.ACTIVE,Relationship.LESS_OR_EQUALS,0);

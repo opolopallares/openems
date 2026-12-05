@@ -306,7 +306,11 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
         this.channel(EvseChargePointZaptec.ChannelId.TOKEN_VALID)
                 .setNextValue(this.api.isTokenValid());
     }
-
+    private boolean hasConfiguredControlCapability() {
+        return this.config != null
+                && !this.config.readOnly()
+                && this.config.maxCurrent() >= 6;
+    }
     @Override
     public synchronized ChargePointAbilities getChargePointAbilities() {
         int chargerState = this.chargerState;
@@ -315,10 +319,10 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                 .setIsEvConnected(chargerState == 2 || chargerState == 3 || chargerState == 5)
                 .setIsReadyForCharging(this.getIsReadyForCharging()
                         || (this.config != null && this.config.resumeExternalStop()
-                            && !this.isReadOnly() && this.hasFreshState()
+                            && this.hasConfiguredControlCapability() && this.hasFreshState()
                             && chargerState == 5 && Boolean.TRUE.equals(this.finalStopActive)
                             && !this.resumeFailed));
-        if (!this.isReadOnly() && this.hasFreshState() && (this.phaseMode == 1 || this.phaseMode == 4)) {
+        if (this.hasConfiguredControlCapability() && this.hasFreshState() && (this.phaseMode == 1 || this.phaseMode == 4)) {
             boolean single = this.phaseMode == 1;
             builder.setApplySetPoint(new ApplySetPoint.Ability.Ampere(
                     single ? SingleOrThreePhase.SINGLE_PHASE : SingleOrThreePhase.THREE_PHASE, 6, this.maxCurrent()));

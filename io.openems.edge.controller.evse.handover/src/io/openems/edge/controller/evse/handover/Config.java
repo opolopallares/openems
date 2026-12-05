@@ -8,6 +8,8 @@ import org.osgi.service.metatype.annotations.ObjectClassDefinition;
  String zaptec_id() default "evseChargePointZaptec0";
  String tibber_id() default "tibberSmartCharging0";
  String evse_id() default "ctrlEvseSingle0";
+ String cluster_id() default "ctrlEvseCluster0";
+ int scheduleLeadSeconds() default 120;
  String ess_id() default "batteryInverter0";
  OwnershipMode mode() default OwnershipMode.TIBBER;
  int takeoverPower() default 1500;

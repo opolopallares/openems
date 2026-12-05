@@ -7,7 +7,9 @@
         </ion-col>
         @if (!imgDidLoad) {
           <ion-col size-md="4" size-xs="9">
+            @if (!handover) {
             <oe-modal-line [name]="'EDGE.INDEX.WIDGETS.EVSE.CHARGE_MODE' | translate" [converter]="CONVERT_TO_MODE_LABEL" [channelAddress]="component.id + '/_PropertyMode'"> </oe-modal-line>
+            }
             <oe-modal-line [name]="'EVSE_SINGLE.HOME.ACTUAL_MODE.LABEL' | translate" [converter]="CONVERT_TO_ACTUAL_MODE_LABEL" [channelAddress]="component.id + '/ActualMode'"> </oe-modal-line>
             <oe-modal-line [name]="'EVSE_SINGLE.HOME.STATE_MACHINE.LABEL' | translate" [converter]="CONVERT_TO_STATE_MACHINE_LABEL" [channelAddress]="component.id + '/StateMachine'"> </oe-modal-line>
             @if (chargePointComponent) {
@@ -18,6 +20,34 @@
         }
       </ion-row>
     </ion-grid>
+    @if (handover) {
+      <ion-grid class="ion-padding-horizontal">
+        <ion-row>
+          <ion-col size="12" size-md="6" offset-md="3">
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:0.9rem">
+              <span>Steuerungshoheit</span><strong>{{ live['ActiveOwner'] ?? '–' }}</strong>
+              <span>Übergabezustand</span><span>{{ live['HandoverState'] ?? '–' }}</span>
+              <span>Batteriesperre</span><span>{{ live['EssDischargeBlocked'] == null ? '–' : live['EssDischargeBlocked'] ? 'Aktiv' : 'Inaktiv' }}</span>
+              <span>PV-Überschuss</span><span>{{ live['AvailablePvSurplus'] == null ? '–' : live['AvailablePvSurplus'] + ' W' }}</span>
+              @if (chargePointComponent?.factoryId === 'Evse.ChargePoint.Zaptec') {
+                <span>Phasenmodus</span><span>{{ live['PhaseMode'] === 1 ? 'Einphasig' : live['PhaseMode'] === 4 ? 'Dreiphasig' : '–' }}</span>
+              }
+            </div>
+          </ion-col>
+        </ion-row>
+        <ion-row class="ion-justify-content-center">
+          @for (mode of modes; track mode.value) {
+            <ion-col size="6" size-sm="4" size-md="3">
+              <ion-button expand="block" [fill]="selectedMode === mode.value ? 'solid' : 'outline'"
+                [disabled]="savingMode" (click)="selectMode(mode.value)">
+                <ion-icon slot="start" [name]="mode.icon"></ion-icon>
+                <span style="white-space:normal">{{ mode.label | translate }}</span>
+              </ion-button>
+            </ion-col>
+          }
+        </ion-row>
+      </ion-grid>
+    }
     @if (payloadFactory != null) {
       <oe-components-scheduler-one-tasks [payloadFactory]="payloadFactory"></oe-components-scheduler-one-tasks>
     }

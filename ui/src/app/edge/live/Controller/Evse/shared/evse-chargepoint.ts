@@ -39,6 +39,8 @@ export abstract class EvseChargepoint {
                 return new Mennekes(chargePoint);
             case "Evse.ChargePoint.Voltie":
                 return new Voltie(chargePoint);
+            case "Evse.ChargePoint.Zaptec":
+                return new Zaptec(chargePoint);
             case "Evse.ChargePoint.Alfen":
                 return new Alfen(chargePoint);
             case "Simulator.Evse.ChargePoint":
@@ -183,4 +185,12 @@ export enum DeviceRole {
     MASTER = 0,
     SLAVE = 1,
     UNKNOWN = 2,
+}
+
+export class Zaptec extends EvseChargepoint {
+    public img = { url: environment.images.EVSE.ZAPTEC ?? null };
+
+    public override hasPhaseSwitchingAbility(): boolean {
+        return this.hasPropertyValue("phaseSwitchEnabled", true);
+    }
 }

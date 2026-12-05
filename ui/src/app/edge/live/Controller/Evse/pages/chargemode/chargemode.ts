@@ -1,3 +1,4 @@
+import { HandoverMode } from "../../shared/handover-mode";
 import { ChangeDetectionStrategy, Component } from "@angular/core";
 import { FormControl, FormGroup } from "@angular/forms";
 import { TranslateService } from "@ngx-translate/core";
@@ -5,7 +6,7 @@ import { LiveDataService } from "src/app/edge/live/livedataservice";
 import { DataService } from "src/app/shared/components/shared/dataservice";
 import { Name } from "src/app/shared/components/shared/name";
 import { AbstractFormlyComponent, OeFormlyField, OeFormlyView, ViewContext, } from "src/app/shared/components/shared/oe-formly-component";
-import { ChannelAddress, CurrentData, Edge, EdgeConfig, Service } from "src/app/shared/shared";
+import { ChannelAddress, CurrentData, Edge, EdgeConfig, Service, Websocket } from "src/app/shared/shared";
 import { Language } from "src/app/shared/type/language";
 import { AssertionUtils } from "src/app/shared/utils/assertions/assertions.utils";
 import { DocsUtils } from "src/app/shared/utils/docs/docs.utils";
@@ -30,6 +31,7 @@ export class ChargeModeComponent extends AbstractFormlyComponent<EvcsChargeModeV
     protected override formlyWrapper: "formly-field-modal" | "formly-field-navigation" = "formly-field-navigation";
     protected component: EdgeConfig.Component | null = null;
     protected modeChannel: any;
+    private saving = false;
 
     constructor(protected override service: Service) {
         super();
@@ -47,6 +49,7 @@ export class ChargeModeComponent extends AbstractFormlyComponent<EvcsChargeModeV
             edge.getCurrentConfig()?.getComponentFromOtherComponentsProperty(component.id, "chargePoint.id") ?? null;
         const isKebaP40Component: boolean = chargePoint?.factoryId === "Evse.ChargePoint.Keba.Modbus";
 
+        const handover = HandoverMode.findHandover(edge, component);
         const lines: OeFormlyField<EvcsChargeModeViewModel>[] = [
             {
                 type: "info-line",
@@ -81,6 +84,10 @@ export class ChargeModeComponent extends AbstractFormlyComponent<EvcsChargeModeV
                         name: translate.instant("EDGE.INDEX.WIDGETS.EVCS.FORCE_CHARGE"),
                         value: Mode.FORCE,
                     },
+                    ...(handover ? [
+                        { name: "Hybrid", value: "HYBRID" },
+                        { name: "Tibber", value: "TIBBER" },
+                    ] : []),
                 ],
             },
             {
@@ -109,6 +116,11 @@ export class ChargeModeComponent extends AbstractFormlyComponent<EvcsChargeModeV
     }
 
     protected override onCurrentData(currentData: CurrentData): void {
+        if (this.saving || HandoverMode.findHandover(this.getEdge(), this.getComponent())) {
+            // Managed modes are derived from both configuration properties.
+            // The base class rebuilds the form on configuration updates.
+            return;
+        }
         this.setFormControlSafelyWithChannel<number>(this.form(), "mode", currentData, this.modeChannel);
     }
 
@@ -121,8 +133,38 @@ export class ChargeModeComponent extends AbstractFormlyComponent<EvcsChargeModeV
         this.component ??= this.getComponent();
         AssertionUtils.assertIsDefined(this.component);
         return new FormGroup({
-            mode: new FormControl(this.component.properties.mode),
+            mode: new FormControl(HandoverMode.selectedMode(this.component,
+                HandoverMode.findHandover(this.getEdge(), this.component))),
         });
+    }
+
+    protected override async applyChanges(
+        fg: FormGroup, service: Service, websocket: Websocket,
+        component: EdgeConfig.Component | null, edge: Edge | null,
+    ): Promise<void> {
+        if (this.saving || !component || !edge) return;
+        const current = edge.getCurrentConfig()?.getComponent(component.id) ?? component;
+        const handover = HandoverMode.findHandover(edge, current);
+        if (!handover) {
+            super.applyChanges(fg, service, websocket, component, edge);
+            return;
+        }
+        const selected = fg.get("mode")?.value;
+        this.saving = true;
+        service.startSpinner("formly-field-modal");
+        try {
+            await HandoverMode.apply(edge, websocket, current, handover, selected);
+            service.toast(this.translate.instant("GENERAL.CHANGE_ACCEPTED"), "success");
+        } catch (reason) {
+            const error = reason as { error?: { message?: string }; message?: string };
+            service.toast(this.translate.instant("GENERAL.CHANGE_FAILED") + "\n" +
+                (error?.error?.message ?? error?.message ?? String(reason)) +
+                " — Check both controller modes; configuration may be partially updated.", "danger");
+        } finally {
+            this.saving = false;
+            fg.markAsPristine();
+            service.stopSpinner("formly-field-modal");
+        }
     }
 
     protected override async getChannelAddresses(): Promise<ChannelAddress[]> {

@@ -1,10 +1,10 @@
+import { HandoverMode } from "../shared/handover-mode";
 import { ChangeDetectionStrategy, Component, inject } from "@angular/core";
 import { FormControl, FormGroup } from "@angular/forms";
-import { filter, take } from "rxjs";
 import { AbstractModal } from "src/app/shared/components/modal/abstractModal";
 import { OeImageComponent } from "src/app/shared/components/oe-img/oe-img";
 import { UserService } from "src/app/shared/service/user.service";
-import { EdgeConfig } from "src/app/shared/shared";
+import { ChannelAddress, CurrentData, EdgeConfig } from "src/app/shared/shared";
 import { AssertionUtils } from "src/app/shared/utils/assertions/assertions.utils";
 import { EvseChargepoint } from "../shared/evse-chargepoint";
 import { ControllerEvseSingleShared } from "../shared/shared";
@@ -49,18 +49,71 @@ export class ModalComponent extends AbstractModal {
 
     private readonly userService = inject(UserService);
 
-    public override async updateComponent(config: EdgeConfig) {
-        return new Promise<void>((res) => {
-            this.route.params
-                .pipe(
-                    filter((params) => params != null),
-                    take(1),
-                )
-                .subscribe((params) => {
-                    this.component = config.getComponent(params.componentId);
-                    res();
-                });
-        });
+    protected handover: EdgeConfig.Component | null = null;
+    protected savingMode = false;
+    protected selectedMode = "";
+    protected live: Record<string, any> = {};
+    protected readonly modes = [
+        { value: "ZERO", label: "EDGE.INDEX.WIDGETS.EVCS.ZERO", icon: "power-outline" },
+        { value: "SURPLUS", label: "EDGE.INDEX.WIDGETS.EVCS.SURPLUS", icon: "sunny-outline" },
+        { value: "MINIMUM", label: "EDGE.INDEX.WIDGETS.EVCS.MINIMUM", icon: "partly-sunny-outline" },
+        { value: "FORCE", label: "EDGE.INDEX.WIDGETS.EVCS.FORCE_CHARGE", icon: "flash-outline" },
+        { value: "HYBRID", label: "Hybrid", icon: "swap-horizontal-outline" },
+        { value: "TIBBER", label: "Tibber", icon: "plug-outline" },
+    ];
+
+    public override updateComponent(config: EdgeConfig): void {
+        const id = this.route.snapshot.params["componentId"] ?? this.component?.id;
+        if (id) this.component = config.getComponent(id);
+        if (this.component && this.edge) {
+            this.handover = HandoverMode.findHandover(this.edge, this.component);
+            this.selectedMode = HandoverMode.selectedMode(this.component, this.handover);
+            this.chargePointComponent = config.getComponentFromOtherComponentsProperty(this.component.id, "chargePoint.id");
+        }
+    }
+
+    protected override getChannelAddresses(): ChannelAddress[] {
+        if (!this.handover || !this.component) return [];
+        const channels = ["_PropertyMode", "ActiveOwner", "HandoverState", "HandoverReason", "EssDischargeBlocked", "AvailablePvSurplus"]
+            .map(c => new ChannelAddress(this.handover!.id, c));
+        channels.push(new ChannelAddress(this.component.id, "_PropertyMode"));
+        if (this.chargePointComponent?.factoryId === "Evse.ChargePoint.Zaptec") {
+            channels.push(new ChannelAddress(this.chargePointComponent.id, "PhaseMode"));
+        }
+        return channels;
+    }
+
+    protected override onCurrentData(data: CurrentData): void {
+        if (!this.handover || !this.component) return;
+        const values = data.allComponents;
+        for (const key of ["ActiveOwner", "HandoverState", "HandoverReason", "EssDischargeBlocked", "AvailablePvSurplus"]) {
+            this.live[key] = values[this.handover.id + "/" + key];
+        }
+        if (this.chargePointComponent) this.live["PhaseMode"] = values[this.chargePointComponent.id + "/PhaseMode"];
+        const owner = values[this.handover.id + "/_PropertyMode"];
+        const native = values[this.component.id + "/_PropertyMode"];
+        if (!this.savingMode && owner != null && native != null) {
+            this.selectedMode = owner === "HYBRID" || owner === "TIBBER" ? owner : native;
+        }
+    }
+
+    protected async selectMode(mode: string): Promise<void> {
+        if (this.savingMode || !this.edge || !this.component || !this.handover) return;
+        this.savingMode = true;
+        try {
+            const current = this.edge.getCurrentConfig()?.getComponent(this.component.id) ?? this.component;
+            const handover = HandoverMode.findHandover(this.edge, current);
+            if (!handover) throw new Error("Handover controller unavailable");
+            await HandoverMode.apply(this.edge, this.websocket, current, handover, mode);
+            this.selectedMode = mode;
+            this.service.toast(this.translate.instant("GENERAL.CHANGE_ACCEPTED"), "success");
+        } catch (reason) {
+            const error = reason as { error?: { message?: string }; message?: string };
+            this.service.toast(this.translate.instant("GENERAL.CHANGE_FAILED") + " — " +
+                (error?.error?.message ?? error?.message ?? String(reason)) + " — Check both controller modes.", "danger");
+        } finally {
+            this.savingMode = false;
+        }
     }
 
     protected override onIsInitialized(): void {

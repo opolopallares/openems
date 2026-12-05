@@ -74,6 +74,7 @@ export const OemMeta: BaseMeta = {
             HARDY_BARTH_CPH1: "assets/img/product_pictures/Evse.ChargePoint.HardyBarth.cPH1.webp",
             ALPITRONIC: null,
             MENNEKES: null,
+            ZAPTEC: "assets/img/product_pictures/Evse.ChargePoint.Zaptec.webp",
             VOLTIE: null,
             ALFEN: null,
             SIMULATOR: "assets/img/product_pictures/Evse.ChargePoint.Simulator.webp",

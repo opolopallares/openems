@@ -97,6 +97,7 @@ export interface Environment {
             readonly HARDY_BARTH_CPH1: string | null;
             readonly ALPITRONIC: string | null;
             readonly MENNEKES: string | null;
+            readonly ZAPTEC?: string | null;
             readonly VOLTIE: string | null;
             readonly ALFEN: string | null;
             readonly SIMULATOR: string | null;

@@ -119,6 +119,50 @@ public final class TibberApiClient {
         });
     }
 
+    record DisableResponse(
+            TibberSmartCharging.DisableResult result,
+            JsonObject vehicle) {
+    }
+
+    CompletableFuture<DisableResponse> disableForHandover() {
+        return this.status().thenCompose(v -> {
+            String status = v.get("smartChargingStatus").getAsString();
+            boolean enabled = enabled(v);
+
+            if (!enabled && "off".equals(status)) {
+                return CompletableFuture.completedFuture(
+                        new DisableResponse(
+                                TibberSmartCharging.DisableResult.ALREADY_DISABLED,
+                                v));
+            }
+
+            if (enabled && "suspended".equals(status)) {
+                return CompletableFuture.completedFuture(
+                        new DisableResponse(
+                                TibberSmartCharging.DisableResult.SUSPENDED,
+                                v));
+            }
+
+            if (!enabled || !"on".equals(status)) {
+                return CompletableFuture.failedFuture(
+                        new IllegalStateException("Unexpected Tibber state"));
+            }
+
+            return this.write(settingKey(v), new JsonPrimitive(false))
+                    .thenApply(after -> {
+                        if (enabled(after)
+                                || !"off".equals(after.get("smartChargingStatus").getAsString())) {
+                            throw new IllegalStateException(
+                                    "Tibber disable not confirmed");
+                        }
+
+                        return new DisableResponse(
+                                TibberSmartCharging.DisableResult.DISABLED_BY_REQUEST,
+                                after);
+                    });
+        });
+    }
+
     public CompletableFuture<JsonObject> setEnabled(boolean desired) {
         return this.status().thenCompose(v -> enabled(v) == desired ? CompletableFuture.completedFuture(v) : this.write(settingKey(v), new JsonPrimitive(desired)))
                 .thenApply(v -> { LOG.info("Tibber readback: desired={}, enabled={}, status={}", desired, enabled(v), v.get("smartChargingStatus")); if (enabled(v) != desired) throw new IllegalStateException("Setting not confirmed"); return v; });

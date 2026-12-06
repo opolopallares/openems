@@ -178,6 +178,94 @@ public class ZaptecApiClient {
         });
     }
 
+
+    /**
+     * Reads installation settings without modifying them.
+     */
+    public CompletableFuture<JsonObject> getInstallationSettings(
+            String installationId) {
+        return this.getToken().thenCompose(token -> {
+            var endpoint = BridgeHttp.create(BASE_URL
+                    + "/api/installation/" + installationId)
+                    .setHeader("Authorization", "Bearer " + token)
+                    .setConnectTimeout(this.timeoutMs)
+                    .setReadTimeout(this.timeoutMs)
+                    .build();
+
+            return this.http.requestJson(endpoint).thenApply(response -> {
+                if (response.status() != HttpStatus.OK) {
+                    throw new CompletionException(
+                            new IllegalStateException(
+                                    "Zaptec installation request failed: "
+                                    + response.status()));
+                }
+                return response.data().getAsJsonObject();
+            });
+        });
+    }
+
+    /**
+     * Sets the installation-wide available current in amperes.
+     */
+    public CompletableFuture<Void> setAvailableCurrent(
+            String installationId, float amps) {
+        return this.setInstallationControl(
+                installationId, amps, null);
+    }
+
+    /**
+     * Updates the installation current budget and optionally
+     * the phase switching threshold in a single request.
+     *
+     * Completion confirms API acceptance, not physical application.
+     * The caller must enforce ownership, installation limits
+     * and rate limiting.
+     */
+    public CompletableFuture<Void> setInstallationControl(
+            String installationId, float amps, Boolean singlePhase) {
+
+        if (!Float.isFinite(amps) || amps < 0 || amps > 32) {
+            return CompletableFuture.failedFuture(
+                    new IllegalArgumentException(
+                            "Invalid Zaptec installation current: " + amps));
+        }
+
+        if (installationId == null || installationId.isBlank()) {
+            return CompletableFuture.failedFuture(
+                    new IllegalArgumentException(
+                            "Missing Zaptec installation ID"));
+        }
+
+        return this.getToken().thenCompose(token -> {
+            var body = new JsonObject();
+            body.addProperty("availableCurrent", amps);
+
+            if (singlePhase != null) {
+                body.addProperty("threeToOnePhaseSwitchCurrent",
+                        singlePhase ? 32 : 0);
+            }
+
+            var endpoint = BridgeHttp.create(BASE_URL
+                    + "/api/installation/" + installationId + "/update")
+                    .setHeader("Authorization", "Bearer " + token)
+                    .setBodyJson(body)
+                    .setConnectTimeout(this.timeoutMs)
+                    .setReadTimeout(this.timeoutMs)
+                    .build();
+
+            return this.http.request(endpoint).thenApply(response -> {
+                if (response.status() != HttpStatus.OK
+                        && response.status() != HttpStatus.NO_CONTENT) {
+                    throw new CompletionException(
+                            new IllegalStateException(
+                                    "Zaptec installation update failed: "
+                                    + response.status()));
+                }
+                return (Void) null;
+            });
+        });
+    }
+
     public CompletableFuture<Void> setPhaseMode(String installationId, boolean singlePhase) {
         return this.getToken().thenCompose(token -> {
             var body = new JsonObject();

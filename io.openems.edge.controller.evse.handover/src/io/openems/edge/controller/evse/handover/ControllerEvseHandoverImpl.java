@@ -1,5 +1,7 @@
 package io.openems.edge.controller.evse.handover;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.concurrent.CompletableFuture;
 import io.openems.edge.energy.api.EnergySchedulable;
 import io.openems.edge.energy.api.handler.EshWithDifferentModes;
@@ -32,11 +34,21 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
  private EvseChargePointZaptec zaptec;
  private State state=State.START;
  private long stateSince, highSince=-1, lowSince=-1, idleSince=-1, retryAt;
- private CompletableFuture<Void> pending;
+ private CompletableFuture<?> pending;
+ private CompletableFuture<TibberSmartCharging.DisableResult> pendingDisable;
  private boolean blocked=false;
  private long pendingSince;
  private boolean pendingTimedOut;
  private String reason="Startup";
+
+ private static final org.slf4j.Logger LOG =
+     org.slf4j.LoggerFactory.getLogger(ControllerEvseHandoverImpl.class);
+
+ private TibberOwnershipStore ownershipStore;
+ private TibberOwnershipStore.State ownershipState;
+ private String ownershipIdentity;
+ private boolean disableConfirmed;
+ private long disableConfirmationDeadline;
  public ControllerEvseHandoverImpl() { super(OpenemsComponent.ChannelId.values(), Controller.ChannelId.values(), ControllerEvseHandover.ChannelId.values()); }
  @Activate private void activate(ComponentContext context, Config config) {
   this.config=config;
@@ -49,6 +61,43 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
  private void transition(State next,long now,String why) { if(state!=next){state=next;stateSince=now;} reason=why; }
  private void publish(ControllerEvseHandover.ChannelId id,Object value){this.channel(id).setNextValue(value);}
  private static long elapsed(long now,long since){return since<0?0:now-since;}
+ private void initializeOwnership(TibberSmartCharging tibber) {
+  var identity=tibber.getOwnershipIdentity();
+
+  if(ownershipStore!=null) {
+   if(!identity.equals(ownershipIdentity)) {
+    throw new IllegalStateException("Tibber ownership identity changed");
+   }
+   return;
+  }
+
+  try {
+   var store=new TibberOwnershipStore(
+       config.stateDirectory(), config.id(), identity);
+   var stored=store.load();
+
+   ownershipIdentity=identity;
+   ownershipState=stored;
+   ownershipStore=store;
+
+   LOG.info("Loaded Tibber ownership state: {}", stored);
+  } catch(IOException e) {
+   throw new UncheckedIOException("Cannot load Tibber ownership state",e);
+  }
+ }
+
+ private void saveOwnership(TibberOwnershipStore.State next) {
+  if(ownershipState==next) return;
+
+  try {
+   ownershipStore.save(next);
+   LOG.info("Tibber ownership state: {} -> {}",ownershipState,next);
+   ownershipState=next;
+  } catch(IOException e) {
+   throw new UncheckedIOException("Cannot save Tibber ownership state",e);
+  }
+ }
+
  private boolean observeSchedule() {
   String start=null;
   Integer power=null;
@@ -99,6 +148,7 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
   // Default to passive before resolving other dependencies, except established local ownership.
   if(state!=State.OPENEMS) zaptec.setExternalControlActive(true);
    TibberSmartCharging tibber=componentManager.getComponent(config.tibber_id());
+    initializeOwnership(tibber);
    ControllerEvseSingle evse=componentManager.getComponent(config.evse_id());
    ManagedSymmetricEss ess=componentManager.getComponent(config.ess_id());
    String status=(String)tibber.channel(TibberSmartCharging.ChannelId.SMART_CHARGING_STATUS).value().get();
@@ -135,33 +185,131 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
        || (hybrid && !tibberSuspended && base==Mode.SURPLUS && connected
            && (scheduleTakeover || minimumOwnership || pvTakeover));
    if(pending!=null && pending.isDone()) {
-    if(pending.isCompletedExceptionally() || pending.isCancelled()) retryAt=now+15000;
-    else retryAt=now+2000; // Allow feedback to enter the process image.
+    if(pending.isCompletedExceptionally() || pending.isCancelled()) {
+      retryAt=now+15000;
+      disableConfirmed=false;
+     }
+    else {
+      retryAt=now+2000;
+      if(pendingDisable!=null) {
+       switch(pendingDisable.join()) {
+        case DISABLED_BY_REQUEST -> {
+         saveOwnership(TibberOwnershipStore.State.DISABLED_BY_OPENEMS);
+         disableConfirmed=true;
+         disableConfirmationDeadline=now+config.timeoutSeconds()*1000L;
+        }
+        case ALREADY_DISABLED -> {
+         saveOwnership(TibberOwnershipStore.State.NONE);
+         disableConfirmed=false;
+        }
+        case SUSPENDED -> {
+         saveOwnership(TibberOwnershipStore.State.NONE);
+         disableConfirmed=false;
+         highSince=-1;
+         transition(State.TIBBER,now,"Respect Tibber suspension");
+        }
+       }
+      }
+     }
     pending=null;
+     pendingDisable=null;
     pendingTimedOut=false;
    }
    if(pending!=null && elapsed(now,pendingSince)>=config.timeoutSeconds()*1000L) pendingTimedOut=true;
-   if(pendingTimedOut) { zaptec.setExternalControlActive(true); transition(State.FAULT,now,"Outstanding Tibber command timed out; waiting for completion"); }
-   else if(!valid || (hybrid&&base!=Mode.SURPLUS)) { zaptec.setExternalControlActive(true); transition(State.FAULT,now,"Invalid feedback or Hybrid requires native SURPLUS"); }
-   else if(state==State.OPENEMS && (!wantLocal||!"off".equals(status))) { zaptec.setExternalControlActive(true); transition(State.RETURN,now,"Release local control"); }
-   else if(state!=State.OPENEMS) {
-    if(pending!=null) { reason="Waiting for outstanding command"; }
-    else {
-     State target=wantLocal?State.TAKEOVER:State.RETURN;
-     if(state!=target && !(state==State.TIBBER&&!wantLocal)) transition(target,now,"Reconciling ownership");
-     if((state==State.TAKEOVER||state==State.RETURN)&&elapsed(now,stateSince)>config.timeoutSeconds()*1000L) { transition(State.FAULT,now,"Handover timeout"); retryAt=now+15000; }
-     else if(zaptec.isControlQuiescent()&&pending==null&&now>=retryAt) {
-      if(wantLocal) {
-       if("off".equals(status)) { transition(State.OPENEMS,now,"Tibber off confirmed"); }
-       else { pendingSince=now; pending=tibber.setSmartChargingEnabled(false); }
-      } else if("on".equals(status)) transition(State.TIBBER,now,"Tibber on confirmed");
-      else if("suspended".equals(status)) {
-        transition(State.TIBBER,now,"Respect Tibber suspension");
+    if(pendingTimedOut) {
+     zaptec.setExternalControlActive(true);
+     transition(State.FAULT,now,"Outstanding Tibber command timed out; waiting for completion");
+    } else if(!valid || (hybrid&&base!=Mode.SURPLUS)) {
+     zaptec.setExternalControlActive(true);
+     transition(State.FAULT,now,"Invalid feedback or Hybrid requires native SURPLUS");
+    } else if(state==State.OPENEMS && (!wantLocal||!"off".equals(status))) {
+     zaptec.setExternalControlActive(true);
+     transition(State.RETURN,now,"Release local control");
+    } else if(state!=State.OPENEMS) {
+     if(pending!=null || now<retryAt) {
+      reason="Waiting for Tibber command or feedback";
+     } else {
+      boolean ambiguous=false;
+      boolean waitingForConfirmation=false;
+
+      switch(ownershipState) {
+       case DISABLING -> {
+        if(disableConfirmed && "off".equals(status)) {
+         saveOwnership(TibberOwnershipStore.State.DISABLED_BY_OPENEMS);
+         disableConfirmed=false;
+        } else if(disableConfirmed && now<disableConfirmationDeadline) {
+         waitingForConfirmation=true;
+        } else if("off".equals(status)) {
+         ambiguous=true;
+         disableConfirmed=false;
+        } else {
+         saveOwnership(TibberOwnershipStore.State.NONE);
+         disableConfirmed=false;
+        }
        }
-      else { pendingSince=now; pending=tibber.setSmartChargingEnabled(true); }
+       case DISABLED_BY_OPENEMS -> {
+        if(disableConfirmed) {
+         if("off".equals(status)) {
+          disableConfirmed=false;
+         } else if(now<disableConfirmationDeadline) {
+          waitingForConfirmation=true;
+         } else {
+          ambiguous=true;
+         }
+        } else if("on".equals(status)||"suspended".equals(status)) {
+         saveOwnership(TibberOwnershipStore.State.NONE);
+        }
+       }
+       case RESTORING -> {
+        if("on".equals(status)||"suspended".equals(status)) {
+         saveOwnership(TibberOwnershipStore.State.NONE);
+        }
+       }
+       case NONE -> {
+        // No outstanding ownership obligation.
+       }
+      }
+
+      if(ambiguous) {
+       transition(State.FAULT,now,"Ambiguous Tibber disable; manual intervention required");
+      } else if(waitingForConfirmation) {
+       transition(State.TAKEOVER,now,"Waiting for Tibber off confirmation");
+      } else {
+       State target=wantLocal?State.TAKEOVER:State.RETURN;
+
+       if(state!=target && !(state==State.TIBBER&&!wantLocal)) {
+        transition(target,now,"Reconciling ownership");
+       }
+
+       if((state==State.TAKEOVER||state==State.RETURN)
+           && elapsed(now,stateSince)>config.timeoutSeconds()*1000L) {
+        transition(State.FAULT,now,"Handover timeout");
+        retryAt=now+15000;
+       } else if(zaptec.isControlQuiescent()) {
+        if(wantLocal) {
+         if("off".equals(status)) {
+          transition(State.OPENEMS,now,"Tibber off confirmed");
+         } else {
+          saveOwnership(TibberOwnershipStore.State.DISABLING);
+          disableConfirmed=false;
+          pendingSince=now;
+          pendingDisable=tibber.disableForHandover();
+          pending=pendingDisable;
+         }
+        } else if(!"off".equals(status)) {
+         transition(State.TIBBER,now,"Respect external Tibber state");
+        } else if(ownershipState==TibberOwnershipStore.State.DISABLED_BY_OPENEMS
+            || ownershipState==TibberOwnershipStore.State.RESTORING) {
+         saveOwnership(TibberOwnershipStore.State.RESTORING);
+         pendingSince=now;
+         pending=tibber.setSmartChargingEnabled(true);
+        } else {
+         transition(State.TIBBER,now,"Respect manually disabled Tibber");
+        }
+       }
+      }
      }
     }
-   }
    // Apply constraint before enabling local writes. MINIMUM can import grid power.
    boolean local=state==State.OPENEMS;
    var evState=params.state();
@@ -192,7 +340,10 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
    publish(ControllerEvseHandover.ChannelId.HANDOVER_STATE,state.name()); publish(ControllerEvseHandover.ChannelId.HANDOVER_REASON,reason);
    publish(ControllerEvseHandover.ChannelId.ESS_DISCHARGE_BLOCKED,blocked); publish(ControllerEvseHandover.ChannelId.HANDOVER_FAILED,state==State.FAULT);
   } catch(OpenemsNamedException|RuntimeException e) {
-   if(zaptec!=null) zaptec.setExternalControlActive(true); transition(State.FAULT,now,"Dependency or constraint error");
+   if(zaptec!=null) zaptec.setExternalControlActive(true); transition(State.FAULT,now,
+        e instanceof UncheckedIOException
+            ? "Ownership storage error"
+            : "Dependency or constraint error");
    publish(ControllerEvseHandover.ChannelId.HANDOVER_STATE,state.name());
    publish(ControllerEvseHandover.ChannelId.HANDOVER_REASON,reason);
    publish(ControllerEvseHandover.ChannelId.HANDOVER_FAILED,true); publish(ControllerEvseHandover.ChannelId.ACTIVE_OWNER,"NONE");

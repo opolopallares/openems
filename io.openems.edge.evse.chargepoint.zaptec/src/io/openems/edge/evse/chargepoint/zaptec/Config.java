@@ -44,8 +44,8 @@ public @interface Config {
     @AttributeDefinition(name = "Polling interval [s]")
     int pollingIntervalSeconds() default 10;
 
-    @AttributeDefinition(name = "Minimum current update interval [s]")
-    int currentUpdateIntervalSeconds() default 90;
+    @AttributeDefinition(name = "Minimum current update interval [s]", description = "Minimum interval between installation-wide charging current adjustments")
+    int currentUpdateIntervalSeconds() default 120;
 
     @AttributeDefinition(name = "Minimum phase switch interval [s]")
     int phaseSwitchIntervalSeconds() default 300;

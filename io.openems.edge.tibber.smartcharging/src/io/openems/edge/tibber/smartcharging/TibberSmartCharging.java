@@ -19,6 +19,22 @@ public interface TibberSmartCharging extends OpenemsComponent {
         ChannelId(Doc doc) { this.doc = doc; }
         @Override public Doc doc() { return this.doc; }
     }
+    enum DisableResult {
+        DISABLED_BY_REQUEST,
+        ALREADY_DISABLED,
+        SUSPENDED
+    }
+
+    CompletableFuture<DisableResult> disableForHandover();
+
     CompletableFuture<Void> setSmartChargingEnabled(boolean enabled);
     CompletableFuture<Void> resumeSmartCharging();
+
+    /**
+     * Returns a stable identity for the configured Tibber home and vehicle.
+     *
+     * @return the ownership identity
+     */
+    String getOwnershipIdentity();
+
 }

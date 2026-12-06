@@ -7,6 +7,7 @@ import org.osgi.service.metatype.annotations.ObjectClassDefinition;
  boolean enabled() default false;
  String zaptec_id() default "evseChargePointZaptec0";
  String tibber_id() default "tibberSmartCharging0";
+    String stateDirectory() default "./state/evse-handover";
  String evse_id() default "ctrlEvseSingle0";
  String cluster_id() default "ctrlEvseCluster0";
  int scheduleLeadSeconds() default 120;

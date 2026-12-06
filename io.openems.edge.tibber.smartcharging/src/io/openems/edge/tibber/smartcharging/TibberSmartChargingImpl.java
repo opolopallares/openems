@@ -1,5 +1,9 @@
 package io.openems.edge.tibber.smartcharging;
 import static org.osgi.service.component.annotations.ConfigurationPolicy.REQUIRE;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Supplier;
 import org.osgi.service.component.ComponentContext;
@@ -70,11 +74,60 @@ public class TibberSmartChargingImpl extends AbstractOpenemsComponent implements
         if (now - this.lastPoll < Math.max(5, this.config.pollingIntervalSeconds()) * 1000L) return;
         this.execute(this.api::status, false);
     }
+    @Override
+    public synchronized String getOwnershipIdentity() {
+        if (this.config == null
+                || this.config.homeId().isBlank()
+                || this.config.vehicleId().isBlank()) {
+            throw new IllegalStateException("Tibber identity unavailable");
+        }
+
+        var identity = this.config.homeId() + "\\n"
+                + this.config.vehicleId();
+
+        try {
+            var digest = MessageDigest.getInstance("SHA-256");
+            return HexFormat.of().formatHex(
+                    digest.digest(identity.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+    }
+
     private boolean freshStatus() {
         return this.knownEnabled != null && this.lastSuccessfulStatus > 0
                 && System.currentTimeMillis() - this.lastSuccessfulStatus
                         < Math.max(5, this.config.pollingIntervalSeconds()) * 1000L;
     }
+    @Override
+    public synchronized CompletableFuture<DisableResult> disableForHandover() {
+        if (!this.running || !this.isEnabled() || this.config.readOnly()) {
+            return CompletableFuture.failedFuture(
+                    new IllegalStateException("Tibber unavailable or read-only"));
+        }
+
+        if (this.pending) {
+            return CompletableFuture.failedFuture(
+                    new IllegalStateException("Tibber busy"));
+        }
+
+        if (this.lastFailure > 0
+                && System.currentTimeMillis() - this.lastFailure < RETRY_DELAY_MS) {
+            return CompletableFuture.failedFuture(
+                    new IllegalStateException("Tibber retry cooldown"));
+        }
+
+        var result = new java.util.concurrent.atomic.AtomicReference<DisableResult>();
+
+        return this.execute(
+                () -> this.api.disableForHandover().thenApply(response -> {
+                    result.set(response.result());
+                    return response.vehicle();
+                }),
+                true
+        ).thenApply(ignored -> result.get());
+    }
+
     @Override public synchronized CompletableFuture<Void> setSmartChargingEnabled(boolean enabled) {
         return this.command("enabled:" + enabled, () -> this.api.setEnabled(enabled),
                 () -> this.freshStatus() && Boolean.valueOf(enabled).equals(this.knownEnabled)

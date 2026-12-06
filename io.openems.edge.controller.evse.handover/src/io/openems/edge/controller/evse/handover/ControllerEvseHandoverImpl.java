@@ -130,8 +130,9 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
    boolean pvTakeover=holdingLocal
        ? lowSince<0 || elapsed(now,lowSince)<config.releaseSeconds()*1000L
        : high && elapsed(now,highSince)>=config.takeoverSeconds()*1000L;
-   boolean wantLocal=config.mode()==OwnershipMode.OPENEMS
-       || (hybrid && base==Mode.SURPLUS && connected
+   boolean tibberSuspended = "suspended".equals(status);
+    boolean wantLocal=config.mode()==OwnershipMode.OPENEMS
+       || (hybrid && !tibberSuspended && base==Mode.SURPLUS && connected
            && (scheduleTakeover || minimumOwnership || pvTakeover));
    if(pending!=null && pending.isDone()) {
     if(pending.isCompletedExceptionally() || pending.isCancelled()) retryAt=now+15000;
@@ -154,7 +155,9 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
        if("off".equals(status)) { transition(State.OPENEMS,now,"Tibber off confirmed"); }
        else { pendingSince=now; pending=tibber.setSmartChargingEnabled(false); }
       } else if("on".equals(status)) transition(State.TIBBER,now,"Tibber on confirmed");
-      else if("suspended".equals(status)) { pendingSince=now; pending=tibber.resumeSmartCharging(); }
+      else if("suspended".equals(status)) {
+        transition(State.TIBBER,now,"Respect Tibber suspension");
+       }
       else { pendingSince=now; pending=tibber.setSmartChargingEnabled(true); }
      }
     }

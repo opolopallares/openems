@@ -93,9 +93,18 @@ public final class Profile {
 
 			public Builder setPhaseSwitchManualWithoutZeroSetPoint(PhaseSwitchDirection direction,
 					ApplySetPoint.Ability.Watt oppositePhaseApplySetPoint) {
-				return this.setPhaseSwitch(new ApplyPhaseSwitch(direction,
-						new PhaseSwitchAbility.ManualWithoutZeroSetPoint(), oppositePhaseApplySetPoint));
-			}
+                return this.setPhaseSwitchManualWithoutZeroSetPoint(
+                        direction, oppositePhaseApplySetPoint, true);
+            }
+
+            public Builder setPhaseSwitchManualWithoutZeroSetPoint(
+                    PhaseSwitchDirection direction,
+                    ApplySetPoint.Ability.Watt oppositePhaseApplySetPoint,
+                    boolean requiresActiveCharging) {
+                return this.setPhaseSwitch(new ApplyPhaseSwitch(direction,
+                        new PhaseSwitchAbility.ManualWithoutZeroSetPoint(requiresActiveCharging),
+                        oppositePhaseApplySetPoint));
+            }
 
 			public Builder setPhaseSwitch(ApplyPhaseSwitch applyPhaseSwitch) {
 				this.phaseSwitch = applyPhaseSwitch;
@@ -306,9 +315,18 @@ public final class Profile {
 
 			public Builder setPhaseSwitchManualWithoutZeroSetPoint(PhaseSwitchDirection direction,
 					ApplySetPoint.Ability.Watt oppositePhaseApplySetPoint) {
-				return this.setPhaseSwitch(new ApplyPhaseSwitch(direction,
-						new PhaseSwitchAbility.ManualWithoutZeroSetPoint(), oppositePhaseApplySetPoint));
-			}
+                return this.setPhaseSwitchManualWithoutZeroSetPoint(
+                        direction, oppositePhaseApplySetPoint, true);
+            }
+
+            public Builder setPhaseSwitchManualWithoutZeroSetPoint(
+                    PhaseSwitchDirection direction,
+                    ApplySetPoint.Ability.Watt oppositePhaseApplySetPoint,
+                    boolean requiresActiveCharging) {
+                return this.setPhaseSwitch(new ApplyPhaseSwitch(direction,
+                        new PhaseSwitchAbility.ManualWithoutZeroSetPoint(requiresActiveCharging),
+                        oppositePhaseApplySetPoint));
+            }
 
 			public ChargePointActions build() throws IllegalArgumentException {
 				if (this.applySetPoint == null) {

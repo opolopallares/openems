@@ -26,7 +26,8 @@ public class Types {
 
 		private static final Duration AUTOMATIC_PHASE_SWITCH_COOLDOWN = Duration.ofSeconds(MAX_AGE);
 		private static final Duration AUTOMATIC_PHASE_SWITCH_PV_LIMIT_WINDOW = Duration.ofMinutes(2);
-		private static final int AUTOMATIC_PHASE_SWITCH_MIN_SAMPLE_COUNT = 60;
+		private static final Duration AUTOMATIC_PHASE_SWITCH_MIN_DURATION = Duration.ofSeconds(59);
+		private static final Duration AUTOMATIC_PHASE_SWITCH_MAX_SAMPLE_GAP = Duration.ofSeconds(10);
 
 		private final TreeMap<Instant, Entry> entries = new TreeMap<>();
 
@@ -35,6 +36,9 @@ public class Types {
 
 		/** True if Current has been set, but no ActivePower was measured. */
 		private boolean appearsToBeFullyCharged = false;
+
+		private Instant noPowerDespiteSetPointSince;
+		private Instant lastFullyChargedSample;
 
 		/** Next allowed timestamp for automatic phase switching. */
 		private Instant automaticPhaseSwitchCooldownUntil;
@@ -56,7 +60,7 @@ public class Types {
 				double directionalNinetyPercentAverage, //
 				int thresholdInWatt, //
 				AutomaticPhaseSwitchThresholdDirection direction, //
-				int sampleCount) {
+				int sampleCount, Duration observedDuration) {
 		}
 
 		public record Entry(Instant time, Integer activePower, int setPoint, int idealSetPoint,
@@ -86,15 +90,35 @@ public class Types {
 			outdatedEntries.clear();
 
 			// Update AppearsToBeFullyCharged
-			if (activePower != null && activePower > CHARGE_THRESHOLD_IN_WATT /* [W] threshold */) {
+			if (this.lastFullyChargedSample != null
+					&& Duration.between(this.lastFullyChargedSample, now)
+							.compareTo(Duration.ofSeconds(10)) > 0) {
+				this.noPowerDespiteSetPointSince = null;
 				this.appearsToBeFullyCharged = false;
+			}
 
-			} else if (this.entriesAreFullyInitialized //
-					&& this.entries.values().stream() //
-							.allMatch(e -> e.setPoint != 0
-									&& (e.activePower != null && e.activePower < CHARGE_THRESHOLD_IN_WATT))) {
-				// Fully initialized, no set-points are zero but activePower is null/little
-				this.appearsToBeFullyCharged = true;
+			this.lastFullyChargedSample = now;
+
+			if (activePower != null
+					&& activePower > CHARGE_THRESHOLD_IN_WATT) {
+				this.appearsToBeFullyCharged = false;
+				this.noPowerDespiteSetPointSince = null;
+
+			} else if (setPointInWatt > 0
+					&& isReadyForCharging
+					&& activePower != null
+					&& activePower < CHARGE_THRESHOLD_IN_WATT) {
+
+				if (this.noPowerDespiteSetPointSince == null) {
+					this.noPowerDespiteSetPointSince = now;
+				}
+
+				if (!now.isBefore(this.noPowerDespiteSetPointSince.plusSeconds(MAX_AGE))) {
+					this.appearsToBeFullyCharged = true;
+				}
+
+			} else {
+				this.noPowerDespiteSetPointSince = null;
 			}
 		}
 
@@ -230,27 +254,38 @@ public class Types {
 
 			final var entries = this.getLastEntriesSince(now.minus(window));
 			final var samplesBuilder = ImmutableList.<Integer>builder();
+			var oldestSample = now;
+			var previousSample = now;
 
 			for (var entry : entries) {
-				if (entry.activePower < CHARGE_THRESHOLD_IN_WATT && entry.idealSetPoint == 0) {
+				if (Duration.between(entry.time(), previousSample)
+						.compareTo(AUTOMATIC_PHASE_SWITCH_MAX_SAMPLE_GAP) > 0) {
+					break;
+				}
+
+				if (entry.activePower == null
+						|| (entry.activePower < CHARGE_THRESHOLD_IN_WATT && entry.idealSetPoint == 0)) {
 					break;
 				}
 
 				samplesBuilder.add(entry.idealSetPoint);
+				oldestSample = entry.time();
+				previousSample = entry.time();
 			}
 
 			if (currentSetPointWithoutPhaseLimitation != null) {
 				samplesBuilder.add(currentSetPointWithoutPhaseLimitation);
 			}
 			return this.evaluateAutomaticPhaseSwitchSetPointWithoutPhaseLimitationSamples(samplesBuilder.build(),
-					thresholdInWatt, direction);
+					thresholdInWatt, direction, Duration.between(oldestSample, now));
 		}
 
 		private AutomaticPhaseSwitchSetPointWithoutPhaseLimitationEvaluation evaluateAutomaticPhaseSwitchSetPointWithoutPhaseLimitationSamples(
-				List<Integer> samples, int thresholdInWatt, AutomaticPhaseSwitchThresholdDirection direction) {
+				List<Integer> samples, int thresholdInWatt, AutomaticPhaseSwitchThresholdDirection direction,
+				Duration observedDuration) {
 			if (samples.isEmpty()) {
 				return new AutomaticPhaseSwitchSetPointWithoutPhaseLimitationEvaluation(false, false, 0, 0,
-						thresholdInWatt, direction, 0);
+						thresholdInWatt, direction, 0, Duration.ZERO);
 			}
 
 			final var directionalNinetyPercentAverage = calculateDirectionalNinetyPercentAverage(samples, direction);
@@ -258,13 +293,14 @@ public class Types {
 			case ABOVE -> directionalNinetyPercentAverage >= thresholdInWatt;
 			case BELOW -> directionalNinetyPercentAverage <= thresholdInWatt;
 			};
-			final var sampleCountReached = samples.size() >= AUTOMATIC_PHASE_SWITCH_MIN_SAMPLE_COUNT;
+			final var durationReached = observedDuration
+					.compareTo(AUTOMATIC_PHASE_SWITCH_MIN_DURATION) >= 0;
 			final var currentPercentage = calculateDirectionalPercentage(directionalNinetyPercentAverage,
 					thresholdInWatt, direction);
 
 			return new AutomaticPhaseSwitchSetPointWithoutPhaseLimitationEvaluation(true,
-					sampleCountReached && thresholdReached, currentPercentage, directionalNinetyPercentAverage,
-					thresholdInWatt, direction, samples.size());
+					durationReached && thresholdReached, currentPercentage, directionalNinetyPercentAverage,
+					thresholdInWatt, direction, samples.size(), observedDuration);
 		}
 
 		/**
@@ -437,6 +473,8 @@ public class Types {
 		 */
 		public synchronized void unsetAppearsToBeFullyCharged() {
 			this.appearsToBeFullyCharged = false;
+			this.noPowerDespiteSetPointSince = null;
+			this.lastFullyChargedSample = null;
 		}
 
 		@Override

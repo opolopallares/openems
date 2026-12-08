@@ -222,6 +222,15 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
     } else if(!valid || (hybrid&&base!=Mode.SURPLUS)) {
      zaptec.setExternalControlActive(true);
      transition(State.FAULT,now,"Invalid feedback or Hybrid requires native SURPLUS");
+    } else if(state==State.OPENEMS
+       && (!wantLocal || zaptec.isPreparingExternalControl())
+       && "off".equals(status)) {
+     if(zaptec.prepareExternalControl()) {
+      zaptec.setExternalControlActive(true);
+      transition(State.RETURN,now,"Three-phase external control prepared");
+     } else {
+      reason="Preparing three-phase external control";
+     }
     } else if(state==State.OPENEMS && (!wantLocal||!"off".equals(status))) {
      zaptec.setExternalControlActive(true);
      transition(State.RETURN,now,"Release local control");

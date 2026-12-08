@@ -39,7 +39,7 @@ public record EvsePowerDistributionApplyHandler(PowerDistributionResult powerDis
 	 * setPointInWattWithoutPhaseLimitation is checked.
 	 */
 	private static final Duration AUTOMATIC_PROBABLE_PHASE_SWITCH_WINDOW = Duration.ofSeconds(20);
-	private static final int AUTOMATIC_THREE_TO_SINGLE_PHASE_SWITCH_WINDOW_MIN_SAMPLE_COUNT = 20;
+	private static final Duration AUTOMATIC_THREE_TO_SINGLE_PHASE_SWITCH_MIN_DURATION = Duration.ofSeconds(19);
 	/**
 	 * Delay for the EpochSecond probable phase switch evaluation. If a probable
 	 * phase switch is detected the next switch is set to now plus this Duration.
@@ -54,7 +54,54 @@ public record EvsePowerDistributionApplyHandler(PowerDistributionResult powerDis
 	 * @param canStartCharging Predicate that calculates if it's okay to start
 	 *                         charging now
 	 */
-	public void startChargeWithPhaseChangeIfRequired(Predicate<Params> canStartCharging) {
+	public void startChargeWithPhaseChangeIfRequired(
+            Predicate<Params> canStartCharging,
+            Predicate<Params> canStartPreferredPhase) {
+
+        final var mode = this.powerDistributionResult.params().mode();
+        final var ability = this.params().combinedAbilities().phaseSwitch();
+
+        if (this.params().phaseSwitching() == PhaseSwitching.AUTOMATIC
+                && this.params().state() == EvseSingleState.CHARGE_PAUSED
+                && ability != null
+                && ability.ability() instanceof ApplyPhaseSwitch.PhaseSwitchAbility.ManualWithoutZeroSetPoint direct
+                && !direct.requiresActiveCharging()) {
+
+            if (mode == io.openems.edge.controller.evse.single.Mode.ZERO) {
+                return;
+            }
+
+            final var target = mode.isSurplusOrMinimum()
+                    ? TO_SINGLE_PHASE : TO_THREE_PHASE;
+
+            if (ability.direction() == target) {
+                this.actionsBuilder.setApplyZeroSetPoint();
+                this.actionsBuilder.setPhaseSwitch(null);
+
+                if (!ability.currentlyAvailable()
+                        || !this.params().canCurrentlyDoPhaseSwitch()) {
+                    return;
+                }
+
+                final var opposite = ability.oppositePhaseApplySetPoint();
+                if (opposite == null || opposite.min() <= 0
+                        || this.powerDistributionResult.idealSetPointInWatt() < opposite.min()) {
+                    return;
+                }
+
+                if (mode == io.openems.edge.controller.evse.single.Mode.SURPLUS
+                        && !canStartPreferredPhase.test(this.params())) {
+                    return;
+                }
+
+                this.applyAutoPhaseSwitchIfDirectionMatches(target);
+                return;
+            }
+
+            this.actionsBuilder.setPhaseSwitch(null);
+            return;
+        }
+
 		if (!this.params().canCurrentlyDoPhaseSwitch() || this.params().phaseSwitching() != PhaseSwitching.AUTOMATIC) {
 			return;
 		}
@@ -117,13 +164,22 @@ public record EvsePowerDistributionApplyHandler(PowerDistributionResult powerDis
 
 		final var phaseSwitchAbility = this.params().combinedAbilities().phaseSwitch();
 		if (phaseSwitchAbility == null //
+				|| !phaseSwitchAbility.currentlyAvailable() //
 				|| phaseSwitchAbility.direction() == null //
 				|| phaseSwitchAbility.oppositePhaseApplySetPoint() == null //
 				|| phaseSwitchAbility.oppositePhaseApplySetPoint().equals(EMPTY_APPLY_SET_POINT_ABILITY)) {
 			return;
 		}
 
-		switch (phaseSwitchAbility.direction()) {
+		if (phaseSwitchAbility.ability() instanceof ApplyPhaseSwitch.PhaseSwitchAbility.ManualWithoutZeroSetPoint direct
+                && !direct.requiresActiveCharging()
+                && this.powerDistributionResult.params().mode()
+                        == io.openems.edge.controller.evse.single.Mode.FORCE) {
+            this.applyAutoPhaseSwitchIfDirectionMatches(TO_THREE_PHASE);
+            return;
+        }
+
+        switch (phaseSwitchAbility.direction()) {
 		case TO_THREE_PHASE -> {
 			var singleToThreeEvaluation = this.handleAutomaticSingleToThreePhaseSwitch();
 			this.logAutomaticPhaseSwitchSummary(Phase.SingleOrThreePhase.THREE_PHASE, phaseSwitchAbility,
@@ -142,7 +198,8 @@ public record EvsePowerDistributionApplyHandler(PowerDistributionResult powerDis
 		final var phaseSwitchAbility = this.params().combinedAbilities().phaseSwitch();
 		final var shouldBeCurrentPhase = targetDirection.getTargetPhase().getOppositePhase();
 
-		if (phaseSwitchAbility != null && phaseSwitchAbility.direction() == targetDirection
+		if (phaseSwitchAbility != null && phaseSwitchAbility.currentlyAvailable()
+				&& phaseSwitchAbility.direction() == targetDirection
 				&& this.params().combinedAbilities().applySetPoint().phase() == shouldBeCurrentPhase) {
 			this.actionsBuilder.setPhaseSwitch(phaseSwitchAbility);
 			this.logTrace("Force switch to " + targetDirection.name() + " phase");
@@ -249,6 +306,7 @@ public record EvsePowerDistributionApplyHandler(PowerDistributionResult powerDis
 		}
 		return "windowActive=" + evaluation.windowActive() //
 				+ ",sampleCount=" + evaluation.sampleCount() //
+				+ ",observedSeconds=" + evaluation.observedDuration().toSeconds() //
 				+ ",threshold=" + evaluation.thresholdInWatt() //
 				+ ",avg90=" + Math.round(evaluation.directionalNinetyPercentAverage()) //
 				+ ",percent=" + Math.round(evaluation.currentPercentage()) //
@@ -304,7 +362,8 @@ public record EvsePowerDistributionApplyHandler(PowerDistributionResult powerDis
 	private static boolean isAutomaticPhaseSwitchWindowThresholdReached(
 			Types.History.AutomaticPhaseSwitchSetPointWithoutPhaseLimitationEvaluation evaluation) {
 		return evaluation.windowActive()
-				&& evaluation.sampleCount() >= AUTOMATIC_THREE_TO_SINGLE_PHASE_SWITCH_WINDOW_MIN_SAMPLE_COUNT
+				&& evaluation.observedDuration()
+						.compareTo(AUTOMATIC_THREE_TO_SINGLE_PHASE_SWITCH_MIN_DURATION) >= 0
 				&& isAutomaticPhaseSwitchThresholdReached(evaluation);
 	}
 

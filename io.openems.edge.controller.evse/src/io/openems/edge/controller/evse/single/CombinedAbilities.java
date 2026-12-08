@@ -52,7 +52,8 @@ public record CombinedAbilities(//
 									this.chargePointAbilities.phaseSwitch().direction(),
 									this.chargePointAbilities.phaseSwitch().ability(), //
 									combineOppositePhaseAbilities(//
-											this.chargePointAbilities, this.electricVehicleAbilities)) //
+											this.chargePointAbilities, this.electricVehicleAbilities),
+						this.chargePointAbilities.phaseSwitch().currentlyAvailable()) //
 							: null;
 
 			return new CombinedAbilities(this.chargePointAbilities, this.electricVehicleAbilities, isReadyForCharging,

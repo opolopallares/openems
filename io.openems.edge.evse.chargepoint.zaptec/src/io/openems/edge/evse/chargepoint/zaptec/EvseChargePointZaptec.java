@@ -11,6 +11,13 @@ public interface EvseChargePointZaptec extends EvseChargePoint {
 
     boolean isControlQuiescent();
 
+    boolean prepareExternalControl();
+
+    boolean isPreparingExternalControl();
+
+    void cancelExternalControlPreparation();
+
+
     public enum ChannelId implements io.openems.edge.common.channel.ChannelId {
 
         EXTERNAL_CONTROL_ACTIVE(Doc.of(OpenemsType.BOOLEAN)),

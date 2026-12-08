@@ -350,4 +350,135 @@ class PowerDistributionTest {
 			assertNotEquals(0, execution.get(0).getApplySetPointInMilliAmpere());
 		}
 	}
+
+    @Test
+    void testPreferredSinglePhaseMinimumStart() {
+        var sut = CalculateTester.generateControllers(1)
+                .set(0, c -> c
+                        .setMode(MINIMUM)
+                        .setState(EvseSingleState.CHARGE_PAUSED)
+                        .setPhaseSwitching(PhaseSwitching.AUTOMATIC)
+                        .setChargePointAbilities(cp -> cp
+                                .setApplySetPoint(new ApplySetPoint.Ability.Ampere(THREE_PHASE, 6, 16))
+                                .setPhaseSwitchManualWithoutZeroSetPoint(
+                                        PhaseSwitchDirection.TO_SINGLE_PHASE,
+                                        new ApplySetPoint.Ability.Watt(SINGLE_PHASE, 1380, 3680),
+                                        false))
+                        .setElectricVehicleAbilities(ev -> ev
+                                .setCanInterrupt(true)))
+                .sum(sum -> sum.withGridActivePower(0))
+                .execute(DistributionStrategy.EQUAL_POWER);
+
+        assertEquals(PhaseSwitchDirection.TO_SINGLE_PHASE,
+                sut.get(0).getPhaseSwitchDirection());
+        assertEquals(0, sut.get(0).getApplySetPointInAmpere());
+    }
+
+    @Test
+    void testPreferredThreePhaseForceStart() {
+        var sut = CalculateTester.generateControllers(1)
+                .set(0, c -> c
+                        .setMode(FORCE)
+                        .setState(EvseSingleState.CHARGE_PAUSED)
+                        .setPhaseSwitching(PhaseSwitching.AUTOMATIC)
+                        .setChargePointAbilities(cp -> cp
+                                .setApplySetPoint(new ApplySetPoint.Ability.Ampere(SINGLE_PHASE, 6, 16))
+                                .setPhaseSwitchManualWithoutZeroSetPoint(
+                                        PhaseSwitchDirection.TO_THREE_PHASE,
+                                        new ApplySetPoint.Ability.Watt(THREE_PHASE, 4140, 11040),
+                                        false))
+                        .setElectricVehicleAbilities(ev -> ev
+                                .setCanInterrupt(true)))
+                .sum(sum -> sum.withGridActivePower(0))
+                .execute(DistributionStrategy.EQUAL_POWER);
+
+        assertEquals(PhaseSwitchDirection.TO_THREE_PHASE,
+                sut.get(0).getPhaseSwitchDirection());
+        assertEquals(0, sut.get(0).getApplySetPointInAmpere());
+    }
+
+    @Test
+    void testPreferredPhaseUnavailableBlocksStart() {
+        var sut = CalculateTester.generateControllers(1)
+                .set(0, c -> c
+                        .setMode(MINIMUM)
+                        .setState(EvseSingleState.CHARGE_PAUSED)
+                        .setPhaseSwitching(PhaseSwitching.AUTOMATIC)
+                        .setChargePointAbilities(cp -> cp
+                                .setApplySetPoint(new ApplySetPoint.Ability.Ampere(THREE_PHASE, 6, 16))
+                                .setPhaseSwitch(new io.openems.edge.evse.api.common.ApplyPhaseSwitch(
+                                        PhaseSwitchDirection.TO_SINGLE_PHASE,
+                                        new io.openems.edge.evse.api.common.ApplyPhaseSwitch.PhaseSwitchAbility.ManualWithoutZeroSetPoint(false),
+                                        new ApplySetPoint.Ability.Watt(SINGLE_PHASE, 1380, 3680),
+                                        false)))
+                        .setElectricVehicleAbilities(ev -> ev
+                                .setCanInterrupt(true)))
+                .sum(sum -> sum.withGridActivePower(0))
+                .execute(DistributionStrategy.EQUAL_POWER);
+
+        assertNull(sut.get(0).getPhaseSwitchDirection());
+        assertEquals(0, sut.get(0).getApplySetPointInAmpere());
+    }
+
+
+    @Test
+    void testPreferredSinglePhaseSurplusStart() {
+        final var history = new Types.History();
+
+        var ct = CalculateTester.generateControllers(1)
+                .set(0, c -> c
+                        .setMode(SURPLUS)
+                        .setState(EvseSingleState.CHARGE_PAUSED)
+                        .setHistory(history)
+                        .setPhaseSwitching(PhaseSwitching.AUTOMATIC)
+                        .setChargePointAbilities(cp -> cp
+                                .setApplySetPoint(new ApplySetPoint.Ability.Ampere(THREE_PHASE, 6, 16))
+                                .setPhaseSwitchManualWithoutZeroSetPoint(
+                                        PhaseSwitchDirection.TO_SINGLE_PHASE,
+                                        new ApplySetPoint.Ability.Watt(SINGLE_PHASE, 1380, 3680),
+                                        false))
+                        .setElectricVehicleAbilities(ev -> ev
+                                .setCanInterrupt(true)))
+                .sum(sum -> sum.withGridActivePower(-6000));
+
+        var sut = ct.execute(DistributionStrategy.EQUAL_POWER);
+
+        assertNull(sut.get(0).getPhaseSwitchDirection());
+        assertEquals(0, sut.get(0).getApplySetPointInAmpere());
+
+        for (int i = 0; i < 30; i++) {
+            history.addEntry(ct.clock.instant(), 0, 0, 6000, true);
+            ct.clock.leap(1, SECONDS);
+        }
+
+        sut = ct.execute(DistributionStrategy.EQUAL_POWER);
+
+        assertEquals(PhaseSwitchDirection.TO_SINGLE_PHASE,
+                sut.get(0).getPhaseSwitchDirection());
+        assertEquals(0, sut.get(0).getApplySetPointInAmpere());
+    }
+
+
+    @Test
+    void testForceSwitchesRunningChargeToThreePhases() {
+        var sut = CalculateTester.generateControllers(1)
+                .set(0, c -> c
+                        .setMode(FORCE)
+                        .setState(EvseSingleState.CHARGING)
+                        .setPhaseSwitching(PhaseSwitching.AUTOMATIC)
+                        .setChargePointAbilities(cp -> cp
+                                .setApplySetPoint(new ApplySetPoint.Ability.Ampere(SINGLE_PHASE, 6, 16))
+                                .setPhaseSwitchManualWithoutZeroSetPoint(
+                                        PhaseSwitchDirection.TO_THREE_PHASE,
+                                        new ApplySetPoint.Ability.Watt(THREE_PHASE, 4140, 11040),
+                                        false))
+                        .setElectricVehicleAbilities(ev -> ev
+                                .setCanInterrupt(true)))
+                .sum(sum -> sum.withGridActivePower(0))
+                .execute(DistributionStrategy.EQUAL_POWER);
+
+        assertEquals(PhaseSwitchDirection.TO_THREE_PHASE,
+                sut.get(0).getPhaseSwitchDirection());
+    }
+
 }

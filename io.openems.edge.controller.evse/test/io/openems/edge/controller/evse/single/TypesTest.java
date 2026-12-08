@@ -75,5 +75,104 @@ public class TypesTest {
 		assertTrue(sixtiethEvaluation.shouldSwitch());
 		assertEquals(60, sixtiethEvaluation.sampleCount());
 	}
+@Test
+	public void testFullyChargedDetectionAfterHistoryGap() {
+	    var now = Instant.now(createDummyClock());
+	    var h = new History();
+
+    // Populate history during normal operation.
+	    for (int i = 0; i < 400; i++) {
+            h.addEntry(now.plusSeconds(i), 0, 0, 0, true);
+            }
+
+   	    assertTrue(h.isEntriesAreFullyInitialized());
+   	    assertFalse(h.getAppearsToBeFullyCharged());
+
+    // Simulate one hour of external charge point control.
+	    var takeover = now.plusSeconds(400 + 3600);
+
+    // First positive set-point after regaining control.
+    	    h.addEntry(takeover, 0, 4140, 4140, true);
+
+    	    assertEquals(1, h.streamAll().count());
+
+    // A single sample must not indicate a fully charged EV.
+    	    assertFalse(h.getAppearsToBeFullyCharged());
+}
+
+	@Test
+	public void testFullyChargedDetectionAfterContinuousChargingRequest() {
+		var now = Instant.now(createDummyClock());
+		var h = new History();
+
+		for (int i = 0; i < 300; i++) {
+			h.addEntry(now.plusSeconds(i), 0, 4140, 4140, true);
+			assertFalse(h.getAppearsToBeFullyCharged());
+		}
+
+		h.addEntry(now.plusSeconds(300), 0, 4140, 4140, true);
+		assertTrue(h.getAppearsToBeFullyCharged());
+
+		// Actual charging must clear the flag.
+		h.addEntry(now.plusSeconds(301), 4000, 4140, 4140, true);
+		assertFalse(h.getAppearsToBeFullyCharged());
+	}
+
+
+	@Test
+	public void testFullyChargedDetectionAfterReset() {
+		var now = Instant.now(createDummyClock());
+		var h = new History();
+
+		for (int i = 0; i <= 300; i++) {
+			h.addEntry(now.plusSeconds(i), 0, 4140, 4140, true);
+		}
+		assertTrue(h.getAppearsToBeFullyCharged());
+
+		h.unsetAppearsToBeFullyCharged();
+		h.addEntry(now.plusSeconds(301), 0, 4140, 4140, true);
+		assertFalse(h.getAppearsToBeFullyCharged());
+	}
+
+	@Test
+	public void testFullyChargedDetectionAfterShortHistoryGap() {
+		var now = Instant.now(createDummyClock());
+		var h = new History();
+
+		for (int i = 0; i < 290; i++) {
+			h.addEntry(now.plusSeconds(i), 0, 4140, 4140, true);
+		}
+
+		for (int i = 310; i < 610; i++) {
+			h.addEntry(now.plusSeconds(i), 0, 4140, 4140, true);
+			assertFalse(h.getAppearsToBeFullyCharged());
+		}
+
+		h.addEntry(now.plusSeconds(610), 0, 4140, 4140, true);
+		assertTrue(h.getAppearsToBeFullyCharged());
+	}
+
+
+	@Test
+	public void testAutomaticPhaseSwitchWithTwoSecondCycle() {
+		var now = Instant.now(createDummyClock());
+		var h = new History();
+
+		for (int i = 0; i < 60; i += 2) {
+			var evaluation = h.evaluateAutomaticPhaseSwitchSetPointWithoutPhaseLimitation(
+					now.plusSeconds(i), 5_000, 4_100,
+					History.AutomaticPhaseSwitchThresholdDirection.ABOVE);
+
+			assertFalse(evaluation.shouldSwitch());
+			h.addEntry(now.plusSeconds(i), 1_000, 1_000, 5_000, true);
+		}
+
+		var evaluation = h.evaluateAutomaticPhaseSwitchSetPointWithoutPhaseLimitation(
+				now.plusSeconds(60), 5_000, 4_100,
+				History.AutomaticPhaseSwitchThresholdDirection.ABOVE);
+
+		assertEquals(31, evaluation.sampleCount());
+		assertTrue(evaluation.shouldSwitch());
+	}
 
 }

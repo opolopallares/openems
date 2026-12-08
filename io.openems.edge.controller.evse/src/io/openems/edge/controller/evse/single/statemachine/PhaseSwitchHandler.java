@@ -12,6 +12,7 @@ import io.openems.common.exceptions.OpenemsError.OpenemsNamedException;
 import io.openems.common.utils.EnumUtils;
 import io.openems.edge.common.statemachine.StateHandler;
 import io.openems.edge.controller.evse.single.EvseSingleState;
+import io.openems.edge.controller.evse.single.Mode;
 import io.openems.edge.evse.api.common.ApplyPhaseSwitch;
 import io.openems.edge.evse.api.common.ApplyPhaseSwitch.PhaseSwitchAbility;
 import io.openems.edge.evse.api.common.ApplyPhaseSwitch.PhaseSwitchAbility.Internal;
@@ -57,6 +58,22 @@ public abstract sealed class PhaseSwitchHandler extends StateHandler<EvseSingleS
 
 	@Override
 	protected EvseSingleState runAndGetNextState(Context context) throws OpenemsNamedException {
+		if (this.action.ability() instanceof ManualWithoutZeroSetPoint ability
+				&& !ability.requiresActiveCharging()) {
+			if (!context.actions.abilities().isEvConnected()) {
+				return EvseSingleState.UNDEFINED;
+			}
+
+			if (context.mode == Mode.ZERO || context.reachedSessionLimit) {
+				context.applyAdjustedActions(b -> b
+						.setApplyZeroSetPoint()
+						.setPhaseSwitch(null));
+				return context.reachedSessionLimit
+						? EvseSingleState.FINISHED_ENERGY_SESSION_LIMIT
+						: EvseSingleState.CHARGE_DISABLED;
+			}
+		}
+
 		final var nextSubState = this.getNextSubState(context);
 		if (nextSubState == SubStateMachine.State.FINISHED) {
 			return EvseSingleState.CHARGING;
@@ -88,6 +105,7 @@ public abstract sealed class PhaseSwitchHandler extends StateHandler<EvseSingleS
 		case Internal _ -> {
 			final var targetPhase = this.getTargetPhase();
 			final var phaseSwitch = context.actions.abilities().phaseSwitch() != null
+					&& context.actions.abilities().phaseSwitch().currentlyAvailable()
 					&& context.actions.abilities().phaseSwitch().direction() == this.action.direction() //
 							? this.action //
 							: null;
@@ -96,7 +114,12 @@ public abstract sealed class PhaseSwitchHandler extends StateHandler<EvseSingleS
 					.setApplyInternalPhaseSwitchPower(targetPhase.count));
 			yield SubStateMachine.State.PHASE_SWITCH_INTERNAL;
 		}
-		case ManualWithoutZeroSetPoint _ -> SubStateMachine.State.ENSURE_CHARGE;
+		case ManualWithoutZeroSetPoint ability -> {
+                    if (ability.requiresActiveCharging()) {
+                        yield SubStateMachine.State.ENSURE_CHARGE;
+                    }
+                    yield SubStateMachine.State.PHASE_SWITCH_MANUAL_WITHOUT_ZERO;
+                }
 		case null, default -> SubStateMachine.State.STOP_CHARGE;
 		};
 	}
@@ -108,9 +131,19 @@ public abstract sealed class PhaseSwitchHandler extends StateHandler<EvseSingleS
 	}
 
 	private void applyManualPhaseSwitchActions(Context context, ApplyPhaseSwitch phaseSwitch) {
+		if (phaseSwitch == null
+				&& this.action.ability() instanceof ManualWithoutZeroSetPoint ability
+				&& !ability.requiresActiveCharging()) {
+			// Wait without changing the current setpoint.
+			return;
+		}
+
 		context.applyAdjustedActions(b -> {
 			if (this.action.ability() instanceof PhaseSwitchAbility.Manual) {
 				b.setApplyZeroSetPoint();
+			} else if (this.action.ability() instanceof ManualWithoutZeroSetPoint ability
+					&& !ability.requiresActiveCharging()) {
+				b.setApplyMinSetPoint();
 			}
 			b.setPhaseSwitch(phaseSwitch);
 		});
@@ -148,7 +181,8 @@ public abstract sealed class PhaseSwitchHandler extends StateHandler<EvseSingleS
 	}
 
 	private boolean isPhaseSwitchCompleted(Context context) {
-		return context.actions.abilities().applySetPoint().phase() == this.getTargetPhase();
+		return context.actions.abilities().applySetPoint().phase() == this.getTargetPhase()
+				&& !context.chargePoint.isPhaseSwitchPending();
 	}
 
 	private boolean isInternalPhaseSwitchCompleted(Context context) {
@@ -160,6 +194,7 @@ public abstract sealed class PhaseSwitchHandler extends StateHandler<EvseSingleS
 		case DEAD_TIME, PREDICATE_FALSE -> {
 			final var targetPhase = this.getTargetPhase();
 			final var phaseSwitch = context.actions.abilities().phaseSwitch() != null
+					&& context.actions.abilities().phaseSwitch().currentlyAvailable()
 					&& context.actions.abilities().phaseSwitch().direction() == this.action.direction() //
 							? this.action //
 							: null;
@@ -176,6 +211,7 @@ public abstract sealed class PhaseSwitchHandler extends StateHandler<EvseSingleS
 		return switch (this.subStateMachine.getPhase(context, () -> this.isPhaseSwitchCompleted(context))) {
 		case DEAD_TIME, PREDICATE_FALSE -> {
 			if (context.actions.abilities().phaseSwitch() != null
+					&& context.actions.abilities().phaseSwitch().currentlyAvailable()
 					&& context.actions.abilities().phaseSwitch().direction() == this.action.direction()) {
 				this.applyManualPhaseSwitchActions(context, this.action);
 			} else {
@@ -189,10 +225,22 @@ public abstract sealed class PhaseSwitchHandler extends StateHandler<EvseSingleS
 	}
 
 	private SubStateMachine.State handlePhaseSwitchManualWithoutZero(Context context) {
+		final boolean direct = this.action.ability() instanceof ManualWithoutZeroSetPoint ability
+				&& !ability.requiresActiveCharging();
+
+		if (direct && this.isPhaseSwitchCompleted(context)) {
+			context.setPhaseSwitchFailed.accept(false);
+			context.applyAdjustedActions(b -> b.setPhaseSwitch(null));
+			return SubStateMachine.State.FINISHED;
+		}
+
 		return switch (this.subStateMachine.getPhaseWithoutDeadTime(context,
 				() -> this.isPhaseSwitchCompleted(context))) {
 		case PREDICATE_FALSE -> {
-			if (context.actions.abilities().phaseSwitch() != null
+			if (direct && context.chargePoint.isPhaseSwitchPending()) {
+				this.applyEnsureChargeActions(context);
+			} else if (context.actions.abilities().phaseSwitch() != null
+					&& context.actions.abilities().phaseSwitch().currentlyAvailable()
 					&& context.actions.abilities().phaseSwitch().direction() == this.action.direction()) {
 				this.applyManualPhaseSwitchActions(context, this.action);
 			} else {
@@ -200,7 +248,17 @@ public abstract sealed class PhaseSwitchHandler extends StateHandler<EvseSingleS
 			}
 			yield SubStateMachine.State.PHASE_SWITCH_MANUAL_WITHOUT_ZERO;
 		}
-		case PREDICATE_TRUE, TIMEOUT_PASSED -> {
+		case PREDICATE_TRUE -> {
+			context.applyAdjustedActions(b -> b.setPhaseSwitch(null));
+			yield SubStateMachine.State.FINISHED;
+		}
+		case TIMEOUT_PASSED -> {
+			if (direct) {
+				if (context.chargePoint.isPhaseSwitchPending()) {
+					this.applyEnsureChargeActions(context);
+				}
+				yield SubStateMachine.State.PHASE_SWITCH_MANUAL_WITHOUT_ZERO;
+			}
 			context.applyAdjustedActions(b -> b.setPhaseSwitch(null));
 			yield SubStateMachine.State.FINISHED;
 		}

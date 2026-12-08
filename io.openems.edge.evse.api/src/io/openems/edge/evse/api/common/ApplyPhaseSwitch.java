@@ -11,7 +11,12 @@ import io.openems.common.jsonrpc.serialization.PolymorphicSerializer;
 import io.openems.edge.common.type.Phase;
 
 public record ApplyPhaseSwitch(PhaseSwitchDirection direction, PhaseSwitchAbility ability,
-		ApplySetPoint.Ability.Watt oppositePhaseApplySetPoint) {
+		ApplySetPoint.Ability.Watt oppositePhaseApplySetPoint, boolean currentlyAvailable) {
+
+	public ApplyPhaseSwitch(PhaseSwitchDirection direction, PhaseSwitchAbility ability,
+			ApplySetPoint.Ability.Watt oppositePhaseApplySetPoint) {
+		this(direction, ability, oppositePhaseApplySetPoint, true);
+	}
 
 	public ApplyPhaseSwitch(PhaseSwitchDirection direction, PhaseSwitchAbility ability) {
 		this(direction, ability, null);
@@ -26,7 +31,8 @@ public record ApplyPhaseSwitch(PhaseSwitchDirection direction, PhaseSwitchAbilit
 		return jsonObjectSerializer(ApplyPhaseSwitch.class, json -> new ApplyPhaseSwitch(//
 				json.getOptionalEnum("direction", PhaseSwitchDirection.class).orElse(null),
 				json.getObject("phaseSwitchAbility", PhaseSwitchAbility.serializer()),
-				json.getObjectOrNull("oppositePhaseApplySetPoint", ApplySetPoint.Ability.Watt.serializer())),
+				json.getObjectOrNull("oppositePhaseApplySetPoint", ApplySetPoint.Ability.Watt.serializer()),
+				json.getOptionalBoolean("currentlyAvailable").orElse(true)),
 				obj -> obj == null //
 						? JsonNull.INSTANCE //
 						: buildJsonObject() //
@@ -36,6 +42,7 @@ public record ApplyPhaseSwitch(PhaseSwitchDirection direction, PhaseSwitchAbilit
 										: ApplySetPoint.Ability.Watt.serializer()
 												.serialize(obj.oppositePhaseApplySetPoint)) //
 								.addProperty("direction", obj.direction) //
+							.addProperty("currentlyAvailable", obj.currentlyAvailable) //
 								.build());
 	}
 
@@ -99,7 +106,11 @@ public record ApplyPhaseSwitch(PhaseSwitchDirection direction, PhaseSwitchAbilit
 			}
 		}
 
-		record ManualWithoutZeroSetPoint() implements PhaseSwitchAbility {
+		record ManualWithoutZeroSetPoint(boolean requiresActiveCharging) implements PhaseSwitchAbility {
+
+            public ManualWithoutZeroSetPoint() {
+                this(true);
+            }
 
 			/**
 			 * Returns a {@link JsonSerializer} for {@link ManualWithoutZeroSetPoint}.
@@ -108,8 +119,10 @@ public record ApplyPhaseSwitch(PhaseSwitchDirection direction, PhaseSwitchAbilit
 			 */
 			public static JsonSerializer<ManualWithoutZeroSetPoint> serializer() {
 				return jsonObjectSerializer(//
-						_ -> new ManualWithoutZeroSetPoint(), //
-						_ -> buildJsonObject() //
+						json -> new ManualWithoutZeroSetPoint(
+                            json.getOptionalBoolean("requiresActiveCharging").orElse(true)), //
+						obj -> buildJsonObject() //
+                            .addProperty("requiresActiveCharging", obj.requiresActiveCharging()) //
 								.build());
 			}
 		}

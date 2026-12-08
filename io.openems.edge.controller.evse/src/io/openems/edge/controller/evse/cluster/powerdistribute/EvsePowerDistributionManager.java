@@ -110,7 +110,9 @@ public class EvsePowerDistributionManager {
 					this.clock.instant(), actionsBuilder, this.logVerbosity);
 
 			applyHelper.applyActions();
-			applyHelper.startChargeWithPhaseChangeIfRequired(this::canStartSurplusChargingWith1Phase);
+			applyHelper.startChargeWithPhaseChangeIfRequired(
+                        this::canStartSurplusChargingWith1Phase,
+                        this::canStartPreferredPhase);
 
 			resultBuilder.add(new CalculationResult(ctrl, distributionResult.params().mode(), actionsBuilder.build()));
 		}
@@ -128,6 +130,22 @@ public class EvsePowerDistributionManager {
 		final var setPointEntries = mapEntriesToMap(this.runSetPointPowerDistribution());
 		final var idealSetPointEntries = mapEntriesToMap(
 				this.runPowerDistribution(this.createEntriesForIdealSetPoint()));
+	for (var p : this.allParams) {
+    var id = p.params().ctrlSingleId();
+    LOG.info(
+        "EVSE DEBUG: id={} mode={} state={} ready={} "
+        + "fullyCharged={} maxPower={} status={} "
+        + "setPoint={} idealSetPoint={}",
+        id,
+        p.mode(),
+        p.params().state(),
+        p.params().combinedAbilities().isReadyForCharging(),
+        p.params().history().getAppearsToBeFullyCharged(),
+        p.options().maxPower(),
+        setPointEntries.get(id).status,
+        setPointEntries.get(id).getSetPointInWatt(),
+        idealSetPointEntries.get(id).getSetPointInWatt());
+}
 
 		final var result = ImmutableList.<PowerDistributionResult>builder();
 		for (var params : this.allParams) {
@@ -270,7 +288,21 @@ public class EvsePowerDistributionManager {
 		return OptionalInt.empty();
 	}
 
-	private boolean canStartSurplusChargingWith1Phase(Params params) {
+	private boolean canStartPreferredPhase(Params params) {
+        final var phaseSwitch = params.combinedAbilities().phaseSwitch();
+        if (phaseSwitch == null || phaseSwitch.oppositePhaseApplySetPoint() == null) {
+            return false;
+        }
+        final int minPower = phaseSwitch.oppositePhaseApplySetPoint().min();
+        if (minPower <= 0) {
+            return false;
+        }
+        return this.canStartSurplusCharging(params,
+                DELAY_BEFORE_CHARGE_START.getDuration(),
+                x -> x >= minPower) == null;
+    }
+
+    private boolean canStartSurplusChargingWith1Phase(Params params) {
 		final var min3PhasePower = this.determinateMinChargePowerFor3Phase(params);
 		if (min3PhasePower.isEmpty()) {
 			return false;

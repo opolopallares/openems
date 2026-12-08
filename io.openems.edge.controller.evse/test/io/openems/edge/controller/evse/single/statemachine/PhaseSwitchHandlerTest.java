@@ -516,6 +516,90 @@ class PhaseSwitchHandlerTest {
 		assertTrue(phaseSwitchFailed.getAsBoolean());
 	}
 
+
+	@Test
+	void testDirectPhaseSwitchFromStandstill() {
+		final var clock = createDummyClock();
+		final var singleSut = generateSingleSut(clock, 0,
+				config -> config.setLogVerbosity(LogVerbosity.DEBUG_LOG));
+		final var ctrl = singleSut.ctrlSingle();
+		final var mode = ctrl.getParams().mode();
+		final var chargePoint = singleSut.chargePoint();
+
+		final var phaseSwitch = new ApplyPhaseSwitch(
+				PhaseSwitchDirection.TO_SINGLE_PHASE,
+				new PhaseSwitchAbility.ManualWithoutZeroSetPoint(false),
+				new ApplySetPoint.Ability.Watt(SINGLE_PHASE, 1380, 3680));
+
+		chargePoint.withActivePower(0);
+		chargePoint.withChargePointAbilities(ChargePointAbilities.create()
+				.setIsEvConnected(true)
+				.setIsReadyForCharging(true)
+				.setApplySetPoint(new ApplySetPoint.Ability.Ampere(THREE_PHASE, 6, 16))
+				.setPhaseSwitch(phaseSwitch)
+				.build());
+
+		var idle = ChargePointActions.from(chargePoint.getChargePointAbilities())
+				.setApplySetPointInAmpere(0)
+				.build();
+
+		for (int i = 0; i < 5; i++) {
+			ctrl.apply(mode, idle);
+		}
+
+		chargePoint.withActivePower(4140);
+		clock.leap(16, SECONDS);
+		ctrl.apply(mode, idle);
+		chargePoint.withActivePower(0);
+		ctrl.apply(mode, idle);
+
+		var request = ChargePointActions.from(chargePoint.getChargePointAbilities())
+				.setApplySetPointInAmpere(0)
+				.setPhaseSwitch(phaseSwitch)
+				.build();
+
+		for (int i = 0; i < 5; i++) {
+			ctrl.apply(mode, request);
+		}
+
+		var sent = chargePoint.getLastChargePointActions();
+		assertEquals(6, sent.applySetPoint().value());
+		assertEquals(PhaseSwitchDirection.TO_SINGLE_PHASE,
+				sent.phaseSwitch().direction());
+
+		chargePoint.withPhaseSwitchPending(true);
+		clock.leap(10, SECONDS);
+
+		ctrl.apply(mode, idle);
+
+		chargePoint.withChargePointAbilities(ChargePointAbilities.create()
+				.setIsEvConnected(true)
+				.setIsReadyForCharging(true)
+				.setApplySetPoint(new ApplySetPoint.Ability.Ampere(SINGLE_PHASE, 6, 16))
+				.build());
+
+		var normal = ChargePointActions.from(chargePoint.getChargePointAbilities())
+				.setApplySetPointInAmpere(16)
+				.build();
+
+		clock.leap(10, SECONDS);
+		ctrl.apply(mode, normal);
+
+		assertTrue(ctrl.debugLog().contains("PhaseSwitchToSinglePhase"));
+		assertEquals(6, chargePoint.getLastChargePointActions().applySetPoint().value());
+
+		chargePoint.withPhaseSwitchPending(false);
+		chargePoint.withActivePower(1380);
+		clock.leap(5, SECONDS);
+
+		ctrl.apply(mode, normal);
+		ctrl.apply(mode, normal);
+
+		assertDebugLog(ctrl, "Mode:Minimum|Charging");
+		assertEquals(16, chargePoint.getLastChargePointActions().applySetPoint().value());
+		assertNull(chargePoint.getLastChargePointActions().phaseSwitch());
+	}
+
 	private static void assertDebugLog(ControllerEvseSingleImpl ctrl, String string) {
 		ctrl.channel(ControllerEvseSingle.ChannelId.ACTUAL_MODE).nextProcessImage();
 		var actual = ctrl.debugLog();

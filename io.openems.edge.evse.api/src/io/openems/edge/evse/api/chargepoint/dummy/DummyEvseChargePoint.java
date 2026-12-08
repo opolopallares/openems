@@ -13,6 +13,7 @@ public class DummyEvseChargePoint extends AbstractDummyEvseChargePoint<DummyEvse
 		implements EvseChargePoint, OpenemsComponent {
 
 	private ChargePointActions lastChargePointActions;
+	private boolean phaseSwitchPending;
 
 	public DummyEvseChargePoint(String id) {
 		super(id, //
@@ -38,5 +39,21 @@ public class DummyEvseChargePoint extends AbstractDummyEvseChargePoint<DummyEvse
 	 */
 	public ChargePointActions getLastChargePointActions() {
 		return this.lastChargePointActions;
+	}
+
+	/**
+	 * Sets whether a phase switch is pending.
+	 *
+	 * @param pending whether the phase switch is pending
+	 * @return this
+	 */
+	public DummyEvseChargePoint withPhaseSwitchPending(boolean pending) {
+		this.phaseSwitchPending = pending;
+		return this;
+	}
+
+	@Override
+	public boolean isPhaseSwitchPending() {
+		return this.phaseSwitchPending;
 	}
 }

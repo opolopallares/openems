@@ -54,7 +54,13 @@ public @interface Config {
     boolean phaseSwitchEnabled() default false;
 
     @AttributeDefinition(name = "Phase switch confirmation timeout [s]")
-    int phaseSwitchTimeoutSeconds() default 120;
+    int phaseSwitchTimeoutSeconds() default 240;
+
+    @AttributeDefinition(
+        name = "Phase switch abort timeout [s]",
+        description = "Abort charging if phase switching remains unconfirmed"
+    )
+    int phaseSwitchAbortTimeoutSeconds() default 600;
 
     @AttributeDefinition(name = "HTTP timeout [s]")
     int httpTimeoutSeconds() default 15;

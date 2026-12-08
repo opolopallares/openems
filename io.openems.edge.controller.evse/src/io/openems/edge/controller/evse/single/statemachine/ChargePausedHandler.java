@@ -5,6 +5,7 @@ import io.openems.edge.common.statemachine.StateHandler;
 import io.openems.edge.controller.evse.single.ChargeSession;
 import io.openems.edge.controller.evse.single.EvseSingleState;
 import io.openems.edge.controller.evse.single.Mode;
+import io.openems.edge.evse.api.common.ApplyPhaseSwitch.PhaseSwitchAbility.ManualWithoutZeroSetPoint;
 
 public class ChargePausedHandler extends StateHandler<EvseSingleState, Context> {
 
@@ -23,6 +24,18 @@ public class ChargePausedHandler extends StateHandler<EvseSingleState, Context> 
 
 		if (context.mode == Mode.ZERO) {
 			return EvseSingleState.CHARGE_DISABLED;
+		}
+
+		if (context.actions.phaseSwitch() != null
+				&& context.actions.phaseSwitch().ability() instanceof ManualWithoutZeroSetPoint ability
+				&& !ability.requiresActiveCharging()) {
+			if (context.mode == Mode.SURPLUS) {
+				context.history.setLastChargeStateChangeTriggeredBySurplus(context.clock.instant());
+			}
+			return switch (context.actions.phaseSwitch().direction()) {
+			case TO_SINGLE_PHASE -> EvseSingleState.PHASE_SWITCH_TO_SINGLE_PHASE;
+			case TO_THREE_PHASE -> EvseSingleState.PHASE_SWITCH_TO_THREE_PHASE;
+			};
 		}
 
 		if (context.actions.applySetPoint() != null && context.actions.applySetPoint().value() > 0) {

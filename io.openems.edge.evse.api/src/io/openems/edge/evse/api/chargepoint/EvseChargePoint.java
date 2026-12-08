@@ -69,6 +69,15 @@ public interface EvseChargePoint extends ElectricityMeter, OpenemsComponent {
 	public boolean isReadOnly();
 
 	/**
+	 * Indicates whether a requested phase switch is awaiting confirmation.
+	 *
+	 * @return true if phase switching is pending
+	 */
+	public default boolean isPhaseSwitchPending() {
+		return false;
+	}
+
+	/**
 	 * Gets the {@link MeterType} of an {@link EvseChargePoint}
 	 * {@link ElectricityMeter}.
 	 * 

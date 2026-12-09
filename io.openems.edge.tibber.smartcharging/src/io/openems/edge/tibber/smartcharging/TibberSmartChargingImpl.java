@@ -29,11 +29,50 @@ public class TibberSmartChargingImpl extends AbstractOpenemsComponent implements
     private TibberApiClient api;
     private Config config;
     private boolean running, pending;
+    private long lifecycleEpoch;
     private long lastPoll;
     private long lastSuccessfulStatus;
     private long lastFailure;
     private Boolean knownEnabled;
     private String knownStatus;
+
+    private long statusGeneration;
+    private volatile StatusSnapshot statusSnapshot =
+            StatusSnapshot.unavailable();
+
+    @Override
+    public synchronized StatusSnapshot getStatusSnapshot() {
+        var snapshot = this.statusSnapshot;
+
+        if (!this.running || !this.isEnabled() || this.config == null) {
+            return StatusSnapshot.unavailable(this.lifecycleEpoch);
+        }
+
+        long maxAgeSeconds =
+                2L * Math.max(5, this.config.pollingIntervalSeconds())
+                + Math.max(1, this.config.httpTimeoutSeconds());
+
+        long ageNanos =
+                System.nanoTime() - snapshot.observedAtNanos();
+
+        if (ageNanos < 0
+                || ageNanos > maxAgeSeconds * 1_000_000_000L) {
+            return new StatusSnapshot(
+                    snapshot.generation(),
+                    null, null, null, true,
+                    snapshot.observedAtNanos(),
+                    snapshot.lifecycleEpoch());
+        }
+
+        return snapshot;
+    }
+
+    private void publishUnavailableSnapshot() {
+        this.statusSnapshot = new StatusSnapshot(
+                ++this.statusGeneration,
+                null, null, null, true, System.nanoTime(),
+                this.lifecycleEpoch);
+    }
     private CompletableFuture<Void> activeCommand;
     private String activeCommandKey;
     private static final long RETRY_DELAY_MS = 15000L;
@@ -55,6 +94,11 @@ public class TibberSmartChargingImpl extends AbstractOpenemsComponent implements
         this.config = config;
         this.bridge = this.httpBridgeFactory.get();
         this.api = new TibberApiClient(this.bridge, config.email(), config.password(), config.homeId(), config.vehicleId(), config.httpTimeoutSeconds());
+        ++this.lifecycleEpoch;
+        this.pending = false;
+        this.activeCommand = null;
+        this.activeCommandKey = null;
+        this.publishUnavailableSnapshot();
         this.running = true;
         this.lastPoll = 0;
         this.lastSuccessfulStatus = 0;
@@ -64,7 +108,16 @@ public class TibberSmartChargingImpl extends AbstractOpenemsComponent implements
         this.channel(TibberSmartCharging.ChannelId.COMMAND_FAILED).setNextValue(false);
     }
     @Deactivate protected synchronized void deactivate() {
+        if (this.api != null) {
+            this.api.disableMutations();
+        }
+
         this.running = false;
+        ++this.lifecycleEpoch;
+        this.pending = false;
+        this.activeCommand = null;
+        this.activeCommandKey = null;
+        this.publishUnavailableSnapshot();
         this.httpBridgeFactory.unget(this.bridge);
         super.deactivate();
     }
@@ -103,18 +156,24 @@ public class TibberSmartChargingImpl extends AbstractOpenemsComponent implements
     public synchronized CompletableFuture<DisableResult> disableForHandover() {
         if (!this.running || !this.isEnabled() || this.config.readOnly()) {
             return CompletableFuture.failedFuture(
-                    new IllegalStateException("Tibber unavailable or read-only"));
+                    new TibberCommandException(
+                            TibberCommandException.Outcome.NOT_EXECUTED,
+                            new IllegalStateException("Tibber unavailable or read-only")));
         }
 
         if (this.pending) {
             return CompletableFuture.failedFuture(
-                    new IllegalStateException("Tibber busy"));
+                    new TibberCommandException(
+                            TibberCommandException.Outcome.NOT_EXECUTED,
+                            new IllegalStateException("Tibber busy")));
         }
 
         if (this.lastFailure > 0
                 && System.currentTimeMillis() - this.lastFailure < RETRY_DELAY_MS) {
             return CompletableFuture.failedFuture(
-                    new IllegalStateException("Tibber retry cooldown"));
+                    new TibberCommandException(
+                            TibberCommandException.Outcome.NOT_EXECUTED,
+                            new IllegalStateException("Tibber retry cooldown")));
         }
 
         var result = new java.util.concurrent.atomic.AtomicReference<DisableResult>();
@@ -173,22 +232,34 @@ public class TibberSmartChargingImpl extends AbstractOpenemsComponent implements
             if (write && this.running) this.channel(TibberSmartCharging.ChannelId.COMMAND_FAILED).setNextValue(true);
             return CompletableFuture.failedFuture(new IllegalStateException("Tibber unavailable, busy or read-only"));
         }
+        final long requestEpoch = this.lifecycleEpoch;
         this.pending = true;
         if (write) LOG.info("Tibber command execution started");
         CompletableFuture<JsonObject> future;
         try { future = task.get(); } catch (RuntimeException e) { future = CompletableFuture.failedFuture(e); }
-        return future.thenAccept(v -> { synchronized (this) { if (this.running) this.publish(v); } }).whenComplete((v,e) -> {
+        return future.thenAccept(v -> {
             synchronized (this) {
+                if (this.running && this.lifecycleEpoch == requestEpoch) {
+                    this.publish(v);
+                }
+            }
+        }).whenComplete((v,e) -> {
+            synchronized (this) {
+                if (!this.running || this.lifecycleEpoch != requestEpoch) {
+                    LOG.debug("Ignoring callback from previous Tibber lifecycle");
+                    return;
+                }
+
                 this.pending = false;
                 if (write && e == null) LOG.info("Tibber command completed successfully");
                 if (e != null) LOG.warn("Tibber {} failed: {}", write ? "command" : "poll", e.getClass().getSimpleName());
                 this.lastPoll = System.currentTimeMillis();
-                if (!this.running) return;
                 if (e != null) {
                     this.knownEnabled = null;
                     this.knownStatus = null;
                     this.lastSuccessfulStatus = 0;
                     this.lastFailure = System.currentTimeMillis();
+                    this.publishUnavailableSnapshot();
                 } else {
                     this.lastFailure = 0;
                 }
@@ -210,6 +281,15 @@ public class TibberSmartChargingImpl extends AbstractOpenemsComponent implements
         this.knownEnabled = TibberApiClient.enabled(v);
         this.knownStatus = string(v, "smartChargingStatus");
         this.lastSuccessfulStatus = System.currentTimeMillis();
+
+        this.statusSnapshot = new StatusSnapshot(
+                ++this.statusGeneration,
+                this.knownEnabled,
+                this.knownStatus,
+                string(v, "chargingStatus"),
+                false,
+                System.nanoTime(),
+                this.lifecycleEpoch);
     }
     private static String string(JsonObject v, String key) { return v.has(key) && !v.get(key).isJsonNull() ? v.get(key).getAsString() : null; }
 }

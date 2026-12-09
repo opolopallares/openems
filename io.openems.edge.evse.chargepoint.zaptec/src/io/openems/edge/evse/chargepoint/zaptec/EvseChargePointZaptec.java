@@ -9,7 +9,13 @@ public interface EvseChargePointZaptec extends EvseChargePoint {
 
     void setExternalControlActive(boolean active);
 
+    void setControlSuspended(boolean suspended);
+
     boolean isControlQuiescent();
+
+    boolean isRestCommunicationHealthy();
+
+    boolean isPhaseAbortLatched();
 
     boolean prepareExternalControl();
 
@@ -21,6 +27,7 @@ public interface EvseChargePointZaptec extends EvseChargePoint {
     public enum ChannelId implements io.openems.edge.common.channel.ChannelId {
 
         EXTERNAL_CONTROL_ACTIVE(Doc.of(OpenemsType.BOOLEAN)),
+        CONTROL_SUSPENDED(Doc.of(OpenemsType.BOOLEAN)),
         CONTROL_QUIESCENT(Doc.of(OpenemsType.BOOLEAN)),
         SET_EXTERNAL_CONTROL_ACTIVE(Doc.of(OpenemsType.BOOLEAN).accessMode(AccessMode.WRITE_ONLY)),
         CHARGER_STATE(Doc.of(OpenemsType.INTEGER)),
@@ -37,6 +44,7 @@ public interface EvseChargePointZaptec extends EvseChargePoint {
         INSTALLATION_STATE_FRESH(Doc.of(OpenemsType.BOOLEAN)),
         ASSIGNED_CURRENT(Doc.of(OpenemsType.INTEGER)),
         API_CONNECTED(Doc.of(OpenemsType.BOOLEAN)),
+        REST_COMMUNICATION_HEALTHY(Doc.of(OpenemsType.BOOLEAN)),
         TOKEN_VALID(Doc.of(OpenemsType.BOOLEAN)),
         CONTROL_PILOT_CURRENT(Doc.of(OpenemsType.INTEGER)),
         TEMPERATURE_MAX(Doc.of(OpenemsType.FLOAT)),

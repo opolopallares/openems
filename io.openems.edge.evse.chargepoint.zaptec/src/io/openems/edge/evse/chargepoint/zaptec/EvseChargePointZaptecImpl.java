@@ -83,6 +83,7 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
     private long externalPreparationAcceptedAt;
 
     private volatile boolean externalControlActive;
+    private volatile boolean controlSuspended;
     private int phaseMode = -1;
     private Instant phaseModeTimestamp;
     private Instant phaseModeTimestampBeforeWrite;
@@ -127,6 +128,7 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
         this.config = config;
         this.lastPhaseWrite = this.componentManager.getClock().millis();
         this.externalControlActive = config.startWithExternalControl();
+        this.controlSuspended = false;
         this.httpBridge = this.httpBridgeFactory.get();
         this.api = new ZaptecApiClient(
                 this.httpBridge,
@@ -156,7 +158,10 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
         this.checkPhaseSwitchTimeout();
         this.updatePhaseDiagnostics();
         this.updateInstallationDiagnostics();
+        this.channel(EvseChargePointZaptec.ChannelId.REST_COMMUNICATION_HEALTHY)
+                .setNextValue(this.isRestCommunicationHealthy());
         this.channel(EvseChargePointZaptec.ChannelId.EXTERNAL_CONTROL_ACTIVE).setNextValue(this.externalControlActive);
+        this.channel(EvseChargePointZaptec.ChannelId.CONTROL_SUSPENDED).setNextValue(this.controlSuspended);
         this.channel(EvseChargePointZaptec.ChannelId.CONTROL_QUIESCENT).setNextValue(this.isControlQuiescent());
         long now = this.componentManager.getClock().millis();
         if (this.requestPending
@@ -177,14 +182,21 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                     return;
                 }
                 if (error != null) {
+                    this.lastSuccessfulPoll = 0;
                     this.channel(EvseChargePointZaptec.ChannelId.API_CONNECTED)
                             .setNextValue(false);
                     return;
                 }
-                this.channel(EvseChargePointZaptec.ChannelId.API_CONNECTED)
-                        .setNextValue(true);
+
                 this.processStates(states);
                 this.lastSuccessfulPoll = this.componentManager.getClock().millis();
+                this.channel(EvseChargePointZaptec.ChannelId.API_CONNECTED)
+                        .setNextValue(true);
+            } catch (RuntimeException e) {
+                this.lastSuccessfulPoll = 0;
+                this.channel(EvseChargePointZaptec.ChannelId.API_CONNECTED)
+                        .setNextValue(false);
+                LOG.warn("Zaptec charger state processing failed", e);
             } finally {
                 this.requestPending = false;
             }
@@ -679,8 +691,8 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
             return;
         }
 
-        if (!this.running || !this.isEnabled() || this.isReadOnly()
-                || !this.hasFreshState()
+        if (this.controlSuspended
+                || !this.isRestCommunicationHealthy() || this.isReadOnly()
                 || !this.hasInstallationControlCapability()
                 || this.writePending || actions == null
                 || (this.phaseMode != 1 && this.phaseMode != 4)) {
@@ -828,6 +840,7 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
         }
         if (!this.running || !this.isEnabled()) return "DISABLED";
         if (this.isReadOnly()) return "READ_ONLY";
+        if (this.controlSuspended) return "CONTROL_SUSPENDED";
         if (this.preparingExternalControl) return "PREPARING_EXTERNAL_CONTROL";
         if (!this.config.phaseSwitchEnabled()) return "PHASE_SWITCH_DISABLED";
         if (!this.hasInstallationControlCapability()) return "INSTALLATION_NOT_READY";
@@ -867,6 +880,14 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
         return Math.max(0, configured);
     }
 
+    @Override
+    public synchronized boolean isRestCommunicationHealthy() {
+        return this.running
+                && this.isEnabled()
+                && this.hasFreshState()
+                && this.hasFreshInstallationState();
+    }
+
     private boolean hasFreshState() {
         return this.config != null && this.lastSuccessfulPoll > 0
                 && this.componentManager.getClock().millis() - this.lastSuccessfulPoll
@@ -885,10 +906,12 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
 
     @Override
     public synchronized boolean prepareExternalControl() {
+        if (this.controlSuspended) {
+            return false;
+        }
         this.preparingExternalControl = true;
 
         if (!this.running || !this.isEnabled() || this.isReadOnly()
-                || (this.phaseTarget != -1 && !this.phaseAbortLatched)
                 || this.writePending
                 || !this.hasInstallationControlCapability()) {
             return false;
@@ -900,11 +923,13 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                 && this.isInstallationCurrentConfirmed(0)
                 && Integer.valueOf(0).equals(
                         this.installationPhaseSwitchCurrentMa)) {
-            if (this.phaseAbortLatched) {
-                this.phaseTarget = -1;
-                this.phaseAcceptedAt = 0;
-                this.phaseDeadline = 0;
+            if (this.phaseTarget != -1) {
+                LOG.info("Zaptec pending phase switch cancelled for external control");
             }
+            this.phaseTarget = -1;
+            this.phaseAcceptedAt = 0;
+            this.phaseDeadline = 0;
+            this.phaseFailed = this.phaseAbortLatched;
             return true;
         }
 
@@ -958,9 +983,25 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
     }
 
     @Override
+    public synchronized void setControlSuspended(boolean suspended) {
+        if (this.controlSuspended == suspended) {
+            return;
+        }
+
+        this.controlSuspended = suspended;
+
+        if (suspended) {
+            this.cancelExternalControlPreparation();
+        }
+
+        LOG.info("Zaptec local control suspended: {}", suspended);
+    }
+
+    @Override
     public synchronized void setExternalControlActive(boolean active) {
         if (active) {
             this.cancelExternalControlPreparation();
+            this.discardExternalPhaseTarget();
         }
         if (this.externalControlActive == active) return;
         this.externalControlActive = active;
@@ -969,9 +1010,36 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
         LOG.info("Zaptec external control active: {}", active);
     }
 
+    private void discardExternalPhaseTarget() {
+        if (this.writePending || this.phaseTarget == -1) {
+            return;
+        }
+
+        LOG.info("Zaptec pending phase target discarded for external control: {}",
+                this.phaseTarget);
+
+        this.phaseTarget = -1;
+        this.phaseAcceptedAt = 0;
+        this.phaseDeadline = 0;
+        this.phaseModeTimestampBeforeWrite = null;
+        this.phaseFailed = this.phaseAbortLatched;
+
+        this.channel(EvseChargePointZaptec.ChannelId.PHASE_SWITCH_PENDING)
+                .setNextValue(false);
+        this.channel(EvseChargePointZaptec.ChannelId.PHASE_SWITCH_FAILED)
+                .setNextValue(this.phaseFailed);
+    }
+
+    @Override
+    public synchronized boolean isPhaseAbortLatched() {
+        return this.phaseAbortLatched;
+    }
+
     @Override
     public synchronized boolean isControlQuiescent() {
-        return this.externalControlActive && !this.writePending && this.phaseTarget == -1;
+        // External ownership requires local writes to be quiescent.
+        // Physical phase confirmation may be unavailable during an API outage.
+        return this.externalControlActive && !this.writePending;
     }
 
     @Override

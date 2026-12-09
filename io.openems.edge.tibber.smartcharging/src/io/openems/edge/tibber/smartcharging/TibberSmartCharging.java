@@ -19,6 +19,62 @@ public interface TibberSmartCharging extends OpenemsComponent {
         ChannelId(Doc doc) { this.doc = doc; }
         @Override public Doc doc() { return this.doc; }
     }
+    /**
+     * Immutable, consistent snapshot of Tibber communication and vehicle state.
+     *
+     * Generation advances after each completed communication attempt.
+     * The observation timestamp uses the monotonic system clock.
+     * The lifecycle epoch identifies the component activation lifecycle.
+     */
+    record StatusSnapshot(
+            long generation,
+            Boolean enabled,
+            String status,
+            String chargingStatus,
+            boolean communicationFailed,
+            long observedAtNanos,
+            long lifecycleEpoch) {
+
+        public StatusSnapshot(
+                long generation,
+                Boolean enabled,
+                String status,
+                String chargingStatus,
+                boolean communicationFailed,
+                long observedAtNanos) {
+            this(generation, enabled, status, chargingStatus,
+                    communicationFailed, observedAtNanos, 0L);
+        }
+
+        public static StatusSnapshot unavailable() {
+            return unavailable(0L);
+        }
+
+        public static StatusSnapshot unavailable(long lifecycleEpoch) {
+            return new StatusSnapshot(
+                    0L, null, null, null, true,
+                    System.nanoTime(), lifecycleEpoch);
+        }
+
+        public boolean isValid() {
+            return !this.communicationFailed
+                    && this.enabled != null
+                    && (Boolean.TRUE.equals(this.enabled)
+                            ? "on".equals(this.status)
+                                    || "suspended".equals(this.status)
+                            : "off".equals(this.status));
+        }
+    }
+
+    /**
+     * Returns an atomic snapshot independent of the process image.
+     *
+     * @return the latest communication snapshot
+     */
+    default StatusSnapshot getStatusSnapshot() {
+        return StatusSnapshot.unavailable();
+    }
+
     enum DisableResult {
         DISABLED_BY_REQUEST,
         ALREADY_DISABLED,

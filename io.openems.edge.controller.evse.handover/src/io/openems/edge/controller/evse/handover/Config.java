@@ -19,6 +19,8 @@ import org.osgi.service.metatype.annotations.ObjectClassDefinition;
  int releaseSeconds() default 600;
  int minimumOwnershipSeconds() default 900;
  int timeoutSeconds() default 120;
+    int restFailureTimeoutSeconds() default 120;
+    int restRecoverySeconds() default 300;
  int batteryReleaseSeconds() default 120;
  int chargingThreshold() default 100;
  String webconsole_configurationFactory_nameHint() default "EVSE Handover [{id}]";

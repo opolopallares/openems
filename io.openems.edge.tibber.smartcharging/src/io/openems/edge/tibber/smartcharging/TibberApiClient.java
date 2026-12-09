@@ -18,6 +18,15 @@ public final class TibberApiClient {
     private final BridgeHttp http;
     private final String email, password, homeId, vehicleId;
     private final int timeout;
+
+    private final Object mutationLock = new Object();
+    private boolean mutationsAllowed = true;
+
+    void disableMutations() {
+        synchronized (this.mutationLock) {
+            this.mutationsAllowed = false;
+        }
+    }
     private String token;
     private Instant expiry = Instant.EPOCH;
 
@@ -46,11 +55,47 @@ public final class TibberApiClient {
         });
     }
 
-    private CompletableFuture<JsonObject> gql(String query, JsonObject variables) {
-        var body = new JsonObject(); body.addProperty("query", query); body.add("variables", variables);
-        return this.token().thenCompose(t -> this.http.requestJson(BridgeHttp.create(BASE + "/v4/gql")
-                .setHeader("Authorization", "Bearer " + t).setBodyJson(body)
-                .setConnectTimeout(this.timeout).setReadTimeout(this.timeout).build()))
+    private CompletableFuture<JsonObject> gql(
+            String query, JsonObject variables) {
+        return this.gql(query, variables, null);
+    }
+
+    private CompletableFuture<JsonObject> gql(
+            String query,
+            JsonObject variables,
+            java.util.function.Consumer<TibberCommandException.Outcome> tracking) {
+
+        var body = new JsonObject();
+        body.addProperty("query", query);
+        body.add("variables", variables);
+
+        return this.token().thenCompose(t -> {
+            var endpoint = BridgeHttp.create(BASE + "/v4/gql")
+                    .setHeader("Authorization", "Bearer " + t)
+                    .setBodyJson(body)
+                    .setConnectTimeout(this.timeout)
+                    .setReadTimeout(this.timeout)
+                    .build();
+
+            if (tracking == null) {
+                return this.http.requestJson(endpoint);
+            }
+
+            synchronized (this.mutationLock) {
+                if (!this.mutationsAllowed) {
+                    return CompletableFuture.failedFuture(
+                            new IllegalStateException(
+                                    "Tibber client lifecycle ended"));
+                }
+
+                tracking.accept(
+                        TibberCommandException.Outcome.OUTCOME_UNKNOWN);
+
+                LOG.info("Tibber GraphQL mutation started");
+
+                return this.http.requestJson(endpoint);
+            }
+        })
                 .thenApply(r -> {
                     if (r.status() != HttpStatus.OK) throw new IllegalStateException("Tibber HTTP failure");
                     var root = r.data().getAsJsonObject();
@@ -107,14 +152,40 @@ public final class TibberApiClient {
         return null;
     }
 
-    private CompletableFuture<JsonObject> write(String key, JsonPrimitive value) {
-        LOG.info("Tibber GraphQL mutation started");
-        var vars = new JsonObject(); vars.addProperty("vehicleId", this.vehicleId); vars.addProperty("homeId", this.homeId);
-        var setting = new JsonObject(); setting.addProperty("key", key); setting.add("value", value);
-        var settings = new JsonArray(); settings.add(setting); vars.add("settings", settings);
-        return this.gql(MUTATION, vars).thenCompose(me -> {
-            if (!this.vehicleId.equals(me.getAsJsonObject("setVehicleSettings").get("id").getAsString())) throw new IllegalStateException("Mutation not confirmed");
+    private CompletableFuture<JsonObject> write(
+            String key, JsonPrimitive value) {
+        return this.write(key, value, outcome -> {});
+    }
+
+    private CompletableFuture<JsonObject> write(
+            String key,
+            JsonPrimitive value,
+            java.util.function.Consumer<TibberCommandException.Outcome> tracking) {
+
+        var vars = new JsonObject();
+        vars.addProperty("vehicleId", this.vehicleId);
+        vars.addProperty("homeId", this.homeId);
+
+        var setting = new JsonObject();
+        setting.addProperty("key", key);
+        setting.add("value", value);
+
+        var settings = new JsonArray();
+        settings.add(setting);
+        vars.add("settings", settings);
+
+        return this.gql(MUTATION, vars, tracking).thenCompose(me -> {
+            if (!this.vehicleId.equals(
+                    me.getAsJsonObject("setVehicleSettings")
+                            .get("id").getAsString())) {
+                throw new IllegalStateException("Mutation not confirmed");
+            }
+
+            tracking.accept(
+                    TibberCommandException.Outcome.ACKNOWLEDGED);
+
             LOG.info("Tibber GraphQL mutation acknowledged");
+
             return this.status();
         });
     }
@@ -125,6 +196,9 @@ public final class TibberApiClient {
     }
 
     CompletableFuture<DisableResponse> disableForHandover() {
+        var outcome = new java.util.concurrent.atomic.AtomicReference<>(
+                TibberCommandException.Outcome.NOT_EXECUTED);
+
         return this.status().thenCompose(v -> {
             String status = v.get("smartChargingStatus").getAsString();
             boolean enabled = enabled(v);
@@ -148,7 +222,7 @@ public final class TibberApiClient {
                         new IllegalStateException("Unexpected Tibber state"));
             }
 
-            return this.write(settingKey(v), new JsonPrimitive(false))
+            return this.write(settingKey(v), new JsonPrimitive(false), outcome::set)
                     .thenApply(after -> {
                         if (enabled(after)
                                 || !"off".equals(after.get("smartChargingStatus").getAsString())) {
@@ -160,8 +234,13 @@ public final class TibberApiClient {
                                 TibberSmartCharging.DisableResult.DISABLED_BY_REQUEST,
                                 after);
                     });
-        });
+        }).exceptionallyCompose(error ->
+                CompletableFuture.failedFuture(
+                        new TibberCommandException(
+                                outcome.get(),
+                                TibberCommandException.unwrap(error))));
     }
+
 
     public CompletableFuture<JsonObject> setEnabled(boolean desired) {
         return this.status().thenCompose(v -> enabled(v) == desired ? CompletableFuture.completedFuture(v) : this.write(settingKey(v), new JsonPrimitive(desired)))

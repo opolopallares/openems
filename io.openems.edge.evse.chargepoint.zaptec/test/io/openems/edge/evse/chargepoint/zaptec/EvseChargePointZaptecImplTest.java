@@ -72,6 +72,9 @@ class EvseChargePointZaptecImplTest {
 
         int failNextWrites = 0;
 
+        boolean failChargerPoll = false;
+        boolean failInstallationPoll = false;
+
         final List<String> requests = new ArrayList<>();
         final List<String> writes = new ArrayList<>();
 
@@ -88,11 +91,23 @@ class EvseChargePointZaptecImplTest {
                                 }
                                 """);
 
-                    case BASE + "/api/installation/test-installation" ->
-                        HttpResponse.ok(installation);
+                    case BASE + "/api/installation/test-installation" -> {
+                    if (failInstallationPoll) {
+                        throw new io.openems.common.bridge.http.api.HttpError.ResponseError(
+                                io.openems.common.types.HttpStatus.INTERNAL_SERVER_ERROR,
+                                "Simulated Zaptec failInstallationPoll");
+                    }
+                    yield HttpResponse.ok(installation);
+                }
 
-                    case BASE + "/api/chargers/test-charger/state" ->
-                        HttpResponse.ok(chargerState);
+                    case BASE + "/api/chargers/test-charger/state" -> {
+                    if (failChargerPoll) {
+                        throw new io.openems.common.bridge.http.api.HttpError.ResponseError(
+                                io.openems.common.types.HttpStatus.INTERNAL_SERVER_ERROR,
+                                "Simulated Zaptec failChargerPoll");
+                    }
+                    yield HttpResponse.ok(chargerState);
+                }
 
                     case BASE + "/api/installation/test-installation/update" -> {
                         writes.add(endpoint.body());
@@ -112,6 +127,138 @@ class EvseChargePointZaptecImplTest {
                             "Unexpected HTTP request: " + endpoint.url());
                 };
             });
+        }
+    }
+
+    @Test
+    void testRestCommunicationFailureAndRecovery() throws Exception {
+        final var clock = createDummyClock();
+
+        final var http = DummyBridgeHttpBundle.of(
+                DummyBridgeHttpFactory.dummyBridgeHttpExecutor(
+                        clock, false));
+
+        final var zaptec = new SimulatedZaptec();
+        zaptec.register(http);
+
+        final var sut = new EvseChargePointZaptecImpl();
+
+        final var test = new ComponentTest(sut)
+                .addReference("componentManager",
+                        new DummyComponentManager(clock))
+                .addReference("httpBridgeFactory", http.factory())
+                .activate(MyConfig.create()
+                        .setId("evseChargePoint0")
+                        .setUsername("test-user")
+                        .setPassword("test-password")
+                        .setChargerId("test-charger")
+                        .setInstallationId("test-installation")
+                        .setReadOnly(false)
+                        .setStartWithExternalControl(false)
+                        .setPhaseSwitchEnabled(true)
+                        .setMaxCurrent(16)
+                        .build());
+
+        try {
+            clock.leap(301, ChronoUnit.SECONDS);
+
+            sut.handleEvent(new Event(
+                    EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                    java.util.Map.of()));
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            test.next(new TestCase());
+
+            final var abilities = sut.getChargePointAbilities();
+
+            assertTrue(sut.isRestCommunicationHealthy());
+            assertTrue(abilities.isReadyForCharging());
+            assertEquals(0, zaptec.writes.size());
+
+            // Charger failure, installation failure, complete failure,
+            // partial recovery and finally complete recovery.
+            final boolean[][] scenarios = {
+                    {true, false},
+                    {false, true},
+                    {true, true},
+                    {false, true},
+                    {false, false}
+            };
+
+            for (boolean[] scenario : scenarios) {
+                zaptec.failChargerPoll = scenario[0];
+                zaptec.failInstallationPoll = scenario[1];
+
+                clock.leap(10, ChronoUnit.SECONDS);
+
+                sut.handleEvent(new Event(
+                        EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                        java.util.Map.of()));
+
+                for (int i = 0; i < 10; i++) {
+                    http.runTasksImmediately();
+                }
+
+                test.next(new TestCase());
+
+                final boolean healthy = !scenario[0] && !scenario[1];
+
+                assertEquals(healthy, sut.isRestCommunicationHealthy());
+
+                if (!healthy) {
+                    // Previously valid actions must not bypass REST health.
+                    for (int amps : new int[] {16, 0}) {
+                        sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
+                                .from(abilities)
+                                .setApplySetPointInAmpere(amps)
+                                .build());
+
+                        for (int i = 0; i < 10; i++) {
+                            http.runTasksImmediately();
+                        }
+
+                        assertEquals(0, zaptec.writes.size());
+                    }
+                }
+            }
+
+            // Allow the regular write interval to elapse.
+            clock.leap(130, ChronoUnit.SECONDS);
+
+            sut.handleEvent(new Event(
+                    EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                    java.util.Map.of()));
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            test.next(new TestCase());
+
+            assertTrue(sut.isRestCommunicationHealthy());
+
+            sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
+                    .from(sut.getChargePointAbilities())
+                    .setApplySetPointInAmpere(16)
+                    .build());
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            assertEquals(1, zaptec.writes.size());
+
+            final var write = com.google.gson.JsonParser
+                    .parseString(zaptec.writes.getLast())
+                    .getAsJsonObject();
+
+            assertEquals(16, write.get("availableCurrent").getAsInt());
+
+        } finally {
+            test.deactivate();
         }
     }
 
@@ -190,6 +337,402 @@ class EvseChargePointZaptecImplTest {
             test.deactivate();
         }
     }
+    @Test
+    void testExternalControlPreparationRetry() throws Exception {
+        final var clock = createDummyClock();
+
+        final var http = DummyBridgeHttpBundle.of(
+                DummyBridgeHttpFactory.dummyBridgeHttpExecutor(
+                        clock, false));
+
+        final var zaptec = new SimulatedZaptec();
+        zaptec.register(http);
+
+        final var sut = new EvseChargePointZaptecImpl();
+
+        final var test = new ComponentTest(sut)
+                .addReference("componentManager",
+                        new DummyComponentManager(clock))
+                .addReference("httpBridgeFactory", http.factory())
+                .activate(MyConfig.create()
+                        .setId("evseChargePoint0")
+                        .setUsername("test-user")
+                        .setPassword("test-password")
+                        .setChargerId("test-charger")
+                        .setInstallationId("test-installation")
+                        .setReadOnly(false)
+                        .setStartWithExternalControl(false)
+                        .setPhaseSwitchEnabled(true)
+                        .setMaxCurrent(16)
+                        .build());
+
+        try {
+            clock.leap(301, ChronoUnit.SECONDS);
+
+            sut.handleEvent(new Event(
+                    EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                    java.util.Map.of()));
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            test.next(new TestCase());
+
+            final var abilities = sut.getChargePointAbilities();
+
+            assertTrue(abilities.phaseSwitch() != null);
+            assertTrue(abilities.phaseSwitch().currentlyAvailable());
+
+            sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
+                    .from(abilities)
+                    .setApplySetPointInAmpere(16)
+                    .setPhaseSwitch(abilities.phaseSwitch())
+                    .build());
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            assertEquals(1, zaptec.writes.size());
+            assertTrue(sut.isPhaseSwitchPending());
+
+            final var firstWrite = com.google.gson.JsonParser
+                    .parseString(zaptec.writes.get(0))
+                    .getAsJsonObject();
+
+            assertEquals(6, firstWrite.get("availableCurrent").getAsInt());
+            assertEquals(32, firstWrite
+                    .get("threeToOnePhaseSwitchCurrent").getAsInt());
+
+            // Reject the first external control preparation command.
+            zaptec.failNextWrites = 1;
+            clock.leap(10, ChronoUnit.SECONDS);
+
+            assertTrue(!sut.prepareExternalControl());
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            assertEquals(2, zaptec.writes.size());
+            assertEquals(0, zaptec.failNextWrites);
+            assertTrue(sut.isPhaseSwitchPending());
+
+            // No immediate retry and no positive local setpoint.
+            assertTrue(!sut.prepareExternalControl());
+
+            sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
+                    .from(abilities)
+                    .setApplySetPointInAmpere(16)
+                    .build());
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            assertEquals(2, zaptec.writes.size());
+
+            // Retry after the write cooldown.
+            clock.leap(10, ChronoUnit.SECONDS);
+
+            assertTrue(!sut.prepareExternalControl());
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            assertEquals(3, zaptec.writes.size());
+
+            final var stopWrite = com.google.gson.JsonParser
+                    .parseString(zaptec.writes.getLast())
+                    .getAsJsonObject();
+
+            assertEquals(0, stopWrite.get("availableCurrent").getAsInt());
+            assertEquals(0, stopWrite
+                    .get("threeToOnePhaseSwitchCurrent").getAsInt());
+
+            // HTTP acceptance alone must not complete the handover.
+            assertTrue(!sut.prepareExternalControl());
+            assertTrue(sut.isPhaseSwitchPending());
+
+            // Reject positive local setpoints during preparation.
+            sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
+                    .from(abilities)
+                    .setApplySetPointInAmpere(16)
+                    .build());
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            assertEquals(3, zaptec.writes.size());
+
+            // Confirm zero current and three-phase configuration.
+            zaptec.installation = INSTALLATION;
+
+            clock.leap(10, ChronoUnit.SECONDS);
+
+            sut.handleEvent(new Event(
+                    EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                    java.util.Map.of()));
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            test.next(new TestCase());
+
+            assertTrue(sut.prepareExternalControl());
+            assertTrue(!sut.isPhaseSwitchPending());
+            assertTrue(sut.getChargePointAbilities().isReadyForCharging());
+
+            sut.setExternalControlActive(true);
+
+            assertTrue(sut.isControlQuiescent());
+            assertEquals(3, zaptec.writes.size());
+
+        } finally {
+            test.deactivate();
+        }
+    }
+
+    @Test
+    void testExternalControlDuringPhaseSwitch() throws Exception {
+        final var clock = createDummyClock();
+
+        final var http = DummyBridgeHttpBundle.of(
+                DummyBridgeHttpFactory.dummyBridgeHttpExecutor(
+                        clock, false));
+
+        final var zaptec = new SimulatedZaptec();
+        zaptec.register(http);
+
+        final var sut = new EvseChargePointZaptecImpl();
+
+        final var test = new ComponentTest(sut)
+                .addReference("componentManager",
+                        new DummyComponentManager(clock))
+                .addReference("httpBridgeFactory", http.factory())
+                .activate(MyConfig.create()
+                        .setId("evseChargePoint0")
+                        .setUsername("test-user")
+                        .setPassword("test-password")
+                        .setChargerId("test-charger")
+                        .setInstallationId("test-installation")
+                        .setReadOnly(false)
+                        .setStartWithExternalControl(false)
+                        .setPhaseSwitchEnabled(true)
+                        .setMaxCurrent(16)
+                        .build());
+
+        try {
+            clock.leap(301, ChronoUnit.SECONDS);
+
+            sut.handleEvent(new Event(
+                    EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                    java.util.Map.of()));
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            test.next(new TestCase());
+
+            final var abilities = sut.getChargePointAbilities();
+
+            assertTrue(abilities.phaseSwitch() != null);
+            assertTrue(abilities.phaseSwitch().currentlyAvailable());
+
+            sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
+                    .from(abilities)
+                    .setApplySetPointInAmpere(16)
+                    .setPhaseSwitch(abilities.phaseSwitch())
+                    .build());
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            assertEquals(1, zaptec.writes.size());
+            assertTrue(sut.isPhaseSwitchPending());
+
+            final var firstWrite = com.google.gson.JsonParser
+                    .parseString(zaptec.writes.get(0))
+                    .getAsJsonObject();
+
+            assertEquals(6, firstWrite.get("availableCurrent").getAsInt());
+            assertEquals(32, firstWrite
+                    .get("threeToOnePhaseSwitchCurrent").getAsInt());
+
+            // Request external control while phase switching is pending.
+            clock.leap(10, ChronoUnit.SECONDS);
+
+            assertTrue(!sut.prepareExternalControl());
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            assertEquals(2, zaptec.writes.size());
+
+            final var stopWrite = com.google.gson.JsonParser
+                    .parseString(zaptec.writes.getLast())
+                    .getAsJsonObject();
+
+            assertEquals(0, stopWrite.get("availableCurrent").getAsInt());
+            assertEquals(0, stopWrite
+                    .get("threeToOnePhaseSwitchCurrent").getAsInt());
+
+            // HTTP acceptance alone must not complete the handover.
+            assertTrue(!sut.prepareExternalControl());
+            assertTrue(sut.isPhaseSwitchPending());
+
+            // Reject positive local setpoints during preparation.
+            sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
+                    .from(abilities)
+                    .setApplySetPointInAmpere(16)
+                    .build());
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            assertEquals(2, zaptec.writes.size());
+
+            // Confirm zero current and three-phase configuration.
+            zaptec.installation = INSTALLATION;
+
+            clock.leap(10, ChronoUnit.SECONDS);
+
+            sut.handleEvent(new Event(
+                    EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                    java.util.Map.of()));
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            test.next(new TestCase());
+
+            assertTrue(sut.prepareExternalControl());
+            assertTrue(!sut.isPhaseSwitchPending());
+            assertTrue(sut.getChargePointAbilities().isReadyForCharging());
+
+            sut.setExternalControlActive(true);
+
+            assertTrue(sut.isControlQuiescent());
+            assertEquals(2, zaptec.writes.size());
+
+        } finally {
+            test.deactivate();
+        }
+    }
+
+    @Test
+    void testExternalControlQuiescenceDuringPendingWrite() throws Exception {
+        final var clock = createDummyClock();
+
+        final var http = DummyBridgeHttpBundle.of(
+                DummyBridgeHttpFactory.dummyBridgeHttpExecutor(
+                        clock, false));
+
+        final var zaptec = new SimulatedZaptec();
+        zaptec.register(http);
+
+        final var sut = new EvseChargePointZaptecImpl();
+
+        final var test = new ComponentTest(sut)
+                .addReference("componentManager",
+                        new DummyComponentManager(clock))
+                .addReference("httpBridgeFactory", http.factory())
+                .activate(MyConfig.create()
+                        .setId("evseChargePoint0")
+                        .setUsername("test-user")
+                        .setPassword("test-password")
+                        .setChargerId("test-charger")
+                        .setInstallationId("test-installation")
+                        .setReadOnly(false)
+                        .setStartWithExternalControl(false)
+                        .setPhaseSwitchEnabled(true)
+                        .setMaxCurrent(16)
+                        .build());
+
+        try {
+            clock.leap(301, ChronoUnit.SECONDS);
+
+            sut.handleEvent(new Event(
+                    EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                    java.util.Map.of()));
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            test.next(new TestCase());
+
+            final var abilities = sut.getChargePointAbilities();
+
+            assertTrue(abilities.phaseSwitch() != null);
+            assertTrue(abilities.phaseSwitch().currentlyAvailable());
+
+            sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
+                    .from(abilities)
+                    .setApplySetPointInAmpere(16)
+                    .setPhaseSwitch(abilities.phaseSwitch())
+                    .build());
+
+            assertTrue(sut.isPhaseSwitchPending());
+            assertTrue(!sut.isControlQuiescent());
+
+            // External control requested before the HTTP callback.
+            sut.setExternalControlActive(true);
+
+            assertTrue(!sut.isControlQuiescent());
+            assertTrue(sut.isPhaseSwitchPending());
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            assertEquals(1, zaptec.writes.size());
+
+            // The write is complete, but physical phase confirmation
+            // is still outstanding.
+            assertTrue(sut.isPhaseSwitchPending());
+            assertTrue(sut.isControlQuiescent());
+
+            // Discard the obsolete phase target after the write completes.
+            sut.setExternalControlActive(true);
+
+            assertTrue(!sut.isPhaseSwitchPending());
+            assertTrue(sut.isControlQuiescent());
+            assertEquals(1, zaptec.writes.size());
+
+            // Discarding the target must not change the reported phase.
+            assertEquals(abilities.applySetPoint().phase(),
+                    sut.getChargePointAbilities().applySetPoint().phase());
+
+            // Reject both positive and zero local setpoints.
+            for (int amps : new int[] {16, 0}) {
+                sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
+                        .from(abilities)
+                        .setApplySetPointInAmpere(amps)
+                        .build());
+
+                for (int i = 0; i < 10; i++) {
+                    http.runTasksImmediately();
+                }
+
+                assertEquals(1, zaptec.writes.size());
+                assertTrue(sut.isControlQuiescent());
+            }
+
+        } finally {
+            test.deactivate();
+        }
+    }
+
     @Test
     void testPhaseSwitchPendingLimitsCurrent() throws Exception {
         final var clock = createDummyClock();
@@ -511,6 +1054,190 @@ class EvseChargePointZaptecImplTest {
 
 
     @Test
+    void testSuspendedControlPreservesPhaseWatchdog() throws Exception {
+        final var clock = createDummyClock();
+
+        final var http = DummyBridgeHttpBundle.of(
+                DummyBridgeHttpFactory.dummyBridgeHttpExecutor(
+                        clock, false));
+
+        final var zaptec = new SimulatedZaptec();
+        zaptec.register(http);
+
+        final var sut = new EvseChargePointZaptecImpl();
+
+        final var test = new ComponentTest(sut)
+                .addReference("componentManager",
+                        new DummyComponentManager(clock))
+                .addReference("httpBridgeFactory", http.factory())
+                .activate(MyConfig.create()
+                        .setId("evseChargePoint0")
+                        .setUsername("test-user")
+                        .setPassword("test-password")
+                        .setChargerId("test-charger")
+                        .setInstallationId("test-installation")
+                        .setReadOnly(false)
+                        .setStartWithExternalControl(false)
+                        .setPhaseSwitchEnabled(true)
+                        .setMaxCurrent(16)
+                        .build());
+
+        try {
+            clock.leap(301, ChronoUnit.SECONDS);
+
+            sut.handleEvent(new Event(
+                    EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                    java.util.Map.of()));
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            test.next(new TestCase());
+
+            final var abilities = sut.getChargePointAbilities();
+
+            assertTrue(abilities.phaseSwitch() != null);
+            assertTrue(abilities.phaseSwitch().currentlyAvailable());
+
+            sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
+                    .from(abilities)
+                    .setApplySetPointInAmpere(16)
+                    .setPhaseSwitch(abilities.phaseSwitch())
+                    .build());
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            assertEquals(1, zaptec.writes.size());
+            assertTrue(sut.isPhaseSwitchPending());
+
+            final var firstWrite = com.google.gson.JsonParser
+                    .parseString(zaptec.writes.get(0))
+                    .getAsJsonObject();
+
+            assertEquals(6, firstWrite.get("availableCurrent").getAsInt());
+            assertEquals(32, firstWrite
+                    .get("threeToOnePhaseSwitchCurrent").getAsInt());
+
+            for (int cycle = 0; cycle < 56; cycle++) {
+                clock.leap(10, ChronoUnit.SECONDS);
+
+                sut.handleEvent(new Event(
+                        EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                        java.util.Map.of()));
+
+                for (int i = 0; i < 10; i++) {
+                    http.runTasksImmediately();
+                }
+
+                test.next(new TestCase());
+
+                sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
+                        .from(sut.getChargePointAbilities())
+                        .setApplySetPointInAmpere(16)
+                        .build());
+
+                for (int i = 0; i < 10; i++) {
+                    http.runTasksImmediately();
+                }
+
+                assertTrue(sut.isPhaseSwitchPending());
+            }
+
+            assertEquals(SingleOrThreePhase.THREE_PHASE,
+                    sut.getChargePointAbilities().applySetPoint().phase());
+
+            for (String body : zaptec.writes) {
+                final var json = com.google.gson.JsonParser
+                        .parseString(body).getAsJsonObject();
+
+                assertEquals(6, json.get("availableCurrent").getAsInt());
+            }
+
+            // Suspend local control before the hard timeout.
+            sut.setControlSuspended(true);
+
+            assertTrue(sut.isPhaseSwitchPending());
+            assertTrue(!sut.isPhaseAbortLatched());
+
+            final int writesBeforeSuspension = zaptec.writes.size();
+
+            // Regular actions must be blocked even with healthy REST.
+            assertTrue(sut.isRestCommunicationHealthy());
+
+            for (int amps : new int[] {16, 0}) {
+                sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
+                        .from(abilities)
+                        .setApplySetPointInAmpere(amps)
+                        .build());
+
+                for (int i = 0; i < 10; i++) {
+                    http.runTasksImmediately();
+                }
+
+                assertEquals(writesBeforeSuspension, zaptec.writes.size());
+            }
+
+            // Lose charger communication while installation REST remains available.
+            zaptec.failChargerPoll = true;
+
+            // Establish the communication failure before the hard timeout.
+            for (int cycle = 0; cycle < 3; cycle++) {
+                clock.leap(10, ChronoUnit.SECONDS);
+
+                sut.handleEvent(new Event(
+                        EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                        java.util.Map.of()));
+
+                for (int i = 0; i < 10; i++) {
+                    http.runTasksImmediately();
+                }
+
+                test.next(new TestCase());
+
+                assertTrue(!sut.isRestCommunicationHealthy());
+                assertTrue(sut.isPhaseSwitchPending());
+                assertTrue(!sut.isPhaseAbortLatched());
+                assertEquals(writesBeforeSuspension, zaptec.writes.size());
+            }
+
+            // The watchdog must remain active during suspension.
+            clock.leap(10, ChronoUnit.SECONDS);
+
+            sut.handleEvent(new Event(
+                    EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                    java.util.Map.of()));
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            test.next(new TestCase());
+
+            assertTrue(!sut.isRestCommunicationHealthy());
+            assertTrue(sut.isPhaseAbortLatched());
+            assertTrue(sut.isPhaseSwitchPending());
+            assertEquals(writesBeforeSuspension + 1, zaptec.writes.size());
+
+            final var stop = com.google.gson.JsonParser
+                    .parseString(zaptec.writes.getLast())
+                    .getAsJsonObject();
+
+            assertEquals(0, stop.get("availableCurrent").getAsInt());
+
+            sut.setControlSuspended(false);
+
+            assertTrue(sut.isPhaseAbortLatched());
+            assertTrue(!sut.getChargePointAbilities().isReadyForCharging());
+
+        } finally {
+            test.deactivate();
+        }
+    }
+
+    @Test
     void testPhaseSwitchHardTimeout() throws Exception {
         final var clock = createDummyClock();
 
@@ -668,6 +1395,36 @@ class EvseChargePointZaptecImplTest {
 
                 assertEquals(0, json.get("availableCurrent").getAsInt());
             }
+
+            // External ownership must not clear the hard timeout latch.
+            assertTrue(sut.isPhaseAbortLatched());
+            assertTrue(sut.isPhaseSwitchPending());
+
+            final int writesBeforeOwnershipChange = zaptec.writes.size();
+
+            sut.setExternalControlActive(true);
+
+            assertTrue(sut.isControlQuiescent());
+            assertTrue(!sut.isPhaseSwitchPending());
+            assertTrue(sut.isPhaseAbortLatched());
+
+            // Simulate local ownership being restored.
+            sut.setExternalControlActive(false);
+
+            assertTrue(sut.isPhaseAbortLatched());
+            assertTrue(!sut.getChargePointAbilities().isReadyForCharging());
+
+            // Even previously valid actions must remain blocked.
+            sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
+                    .from(abilities)
+                    .setApplySetPointInAmpere(16)
+                    .build());
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            assertEquals(writesBeforeOwnershipChange, zaptec.writes.size());
 
             // Late confirmation after hard timeout
             zaptec.installation = INSTALLATION

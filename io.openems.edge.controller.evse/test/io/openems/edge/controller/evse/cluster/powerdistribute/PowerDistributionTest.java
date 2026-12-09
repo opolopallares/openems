@@ -481,4 +481,216 @@ class PowerDistributionTest {
                 sut.get(0).getPhaseSwitchDirection());
     }
 
+
+    @Test
+    void testTransitionBudgetMinimumStart() {
+        var sut = CalculateTester.generateControllers(1)
+                .set(0, c -> c
+                        .setMode(MINIMUM)
+                        .setState(EvseSingleState.CHARGE_PAUSED)
+                        .setPhaseSwitching(PhaseSwitching.AUTOMATIC)
+                        .setChargePointAbilities(cp -> cp
+                                .setIsEvConnected(true)
+                                .setApplySetPoint(new ApplySetPoint.Ability.Ampere(THREE_PHASE, 6, 16))
+                                .setPhaseSwitch(new io.openems.edge.evse.api.common.ApplyPhaseSwitch(
+                                        PhaseSwitchDirection.TO_SINGLE_PHASE,
+                                        new io.openems.edge.evse.api.common.ApplyPhaseSwitch.PhaseSwitchAbility.ManualWithoutZeroSetPoint(false, true),
+                                        new ApplySetPoint.Ability.Watt(SINGLE_PHASE, 1380, 3680),
+                                        true)))
+                        .setElectricVehicleAbilities(ev -> ev
+                                .setCanInterrupt(true)))
+                .sum(sum -> sum.withGridActivePower(0))
+                .execute(DistributionStrategy.EQUAL_POWER);
+
+        assertEquals(PhaseSwitchDirection.TO_SINGLE_PHASE,
+                sut.get(0).getPhaseSwitchDirection());
+        assertEquals(0, sut.get(0).getApplySetPointInAmpere());
+        assertEquals(4140,
+                sut.get(0).getPhaseSwitchPowerBudgetInWatt());
+
+    }
+
+    @Test
+    void testTransitionBudgetForceStart() {
+        var sut = CalculateTester.generateControllers(1)
+                .set(0, c -> c
+                        .setMode(FORCE)
+                        .setState(EvseSingleState.CHARGE_PAUSED)
+                        .setPhaseSwitching(PhaseSwitching.AUTOMATIC)
+                        .setChargePointAbilities(cp -> cp
+                                .setIsEvConnected(true)
+                                .setApplySetPoint(new ApplySetPoint.Ability.Ampere(SINGLE_PHASE, 6, 16))
+                                .setPhaseSwitch(new io.openems.edge.evse.api.common.ApplyPhaseSwitch(
+                                        PhaseSwitchDirection.TO_THREE_PHASE,
+                                        new io.openems.edge.evse.api.common.ApplyPhaseSwitch.PhaseSwitchAbility.ManualWithoutZeroSetPoint(false, true),
+                                        new ApplySetPoint.Ability.Watt(THREE_PHASE, 4140, 11040),
+                                        true)))
+                        .setElectricVehicleAbilities(ev -> ev
+                                .setCanInterrupt(true)))
+                .sum(sum -> sum.withGridActivePower(0))
+                .execute(DistributionStrategy.EQUAL_POWER);
+
+        assertEquals(PhaseSwitchDirection.TO_THREE_PHASE,
+                sut.get(0).getPhaseSwitchDirection());
+        assertEquals(0, sut.get(0).getApplySetPointInAmpere());
+        assertEquals(4140,
+                sut.get(0).getPhaseSwitchPowerBudgetInWatt());
+
+    }
+
+    @Test
+    void testTransitionBudgetSurplusStart() {
+        final var history = new Types.History();
+
+        var ct = CalculateTester.generateControllers(1)
+                .set(0, c -> c
+                        .setMode(SURPLUS)
+                        .setState(EvseSingleState.CHARGE_PAUSED)
+                        .setHistory(history)
+                        .setPhaseSwitching(PhaseSwitching.AUTOMATIC)
+                        .setChargePointAbilities(cp -> cp
+                                .setIsEvConnected(true)
+                                .setApplySetPoint(new ApplySetPoint.Ability.Ampere(THREE_PHASE, 6, 16))
+                                .setPhaseSwitch(new io.openems.edge.evse.api.common.ApplyPhaseSwitch(
+                                        PhaseSwitchDirection.TO_SINGLE_PHASE,
+                                        new io.openems.edge.evse.api.common.ApplyPhaseSwitch.PhaseSwitchAbility.ManualWithoutZeroSetPoint(false, true),
+                                        new ApplySetPoint.Ability.Watt(SINGLE_PHASE, 1380, 3680),
+                                        true)))
+                        .setElectricVehicleAbilities(ev -> ev
+                                .setCanInterrupt(true)))
+                .sum(sum -> sum.withGridActivePower(-6000));
+
+        var sut = ct.execute(DistributionStrategy.EQUAL_POWER);
+
+        assertNull(sut.get(0).getPhaseSwitchDirection());
+        assertEquals(0, sut.get(0).getPhaseSwitchPowerBudgetInWatt());
+        assertEquals(0, sut.get(0).getApplySetPointInAmpere());
+
+        for (int i = 0; i < 30; i++) {
+            history.addEntry(ct.clock.instant(), 0, 0, 6000, true);
+            ct.clock.leap(1, SECONDS);
+        }
+
+        sut = ct.execute(DistributionStrategy.EQUAL_POWER);
+
+        assertEquals(PhaseSwitchDirection.TO_SINGLE_PHASE,
+                sut.get(0).getPhaseSwitchDirection());
+        assertEquals(0, sut.get(0).getApplySetPointInAmpere());
+        assertEquals(4140,
+                sut.get(0).getPhaseSwitchPowerBudgetInWatt());
+
+    }
+
+    @Test
+    void testTransitionBudgetForceWhileCharging() {
+        var sut = CalculateTester.generateControllers(1)
+                .set(0, c -> c
+                        .setMode(FORCE)
+                        .setState(EvseSingleState.CHARGING)
+                        .setPhaseSwitching(PhaseSwitching.AUTOMATIC)
+                        .setChargePointAbilities(cp -> cp
+                                .setIsEvConnected(true)
+                                .setApplySetPoint(new ApplySetPoint.Ability.Ampere(SINGLE_PHASE, 6, 16))
+                                .setPhaseSwitch(new io.openems.edge.evse.api.common.ApplyPhaseSwitch(
+                                        PhaseSwitchDirection.TO_THREE_PHASE,
+                                        new io.openems.edge.evse.api.common.ApplyPhaseSwitch.PhaseSwitchAbility.ManualWithoutZeroSetPoint(false, true),
+                                        new ApplySetPoint.Ability.Watt(THREE_PHASE, 4140, 11040),
+                                        true)))
+                        .setElectricVehicleAbilities(ev -> ev
+                                .setCanInterrupt(true)))
+                .sum(sum -> sum.withGridActivePower(0))
+                .execute(DistributionStrategy.EQUAL_POWER);
+
+        assertEquals(PhaseSwitchDirection.TO_THREE_PHASE,
+                sut.get(0).getPhaseSwitchDirection());
+        assertEquals(4140,
+                sut.get(0).getPhaseSwitchPowerBudgetInWatt());
+
+    }
+
+    @Test
+    void testTransitionBudgetSurplusStartAt1379W() {
+        final var history = new Types.History();
+
+        var ct = CalculateTester.generateControllers(1)
+                .set(0, c -> c
+                        .setMode(SURPLUS)
+                        .setState(EvseSingleState.CHARGE_PAUSED)
+                        .setHistory(history)
+                        .setPhaseSwitching(PhaseSwitching.AUTOMATIC)
+                        .setChargePointAbilities(cp -> cp
+                                .setIsEvConnected(true)
+                                .setApplySetPoint(new ApplySetPoint.Ability.Ampere(THREE_PHASE, 6, 16))
+                                .setPhaseSwitch(new io.openems.edge.evse.api.common.ApplyPhaseSwitch(
+                                        PhaseSwitchDirection.TO_SINGLE_PHASE,
+                                        new io.openems.edge.evse.api.common.ApplyPhaseSwitch.PhaseSwitchAbility.ManualWithoutZeroSetPoint(false, true),
+                                        new ApplySetPoint.Ability.Watt(SINGLE_PHASE, 1380, 3680),
+                                        true)))
+                        .setElectricVehicleAbilities(ev -> ev
+                                .setCanInterrupt(true)))
+                .sum(sum -> sum.withGridActivePower(-1379));
+
+        var sut = ct.execute(DistributionStrategy.EQUAL_POWER);
+
+        assertNull(sut.get(0).getPhaseSwitchDirection());
+        assertEquals(0, sut.get(0).getPhaseSwitchPowerBudgetInWatt());
+        assertEquals(0, sut.get(0).getApplySetPointInAmpere());
+
+        for (int i = 0; i < 30; i++) {
+            history.addEntry(ct.clock.instant(), 0, 0, 1379, true);
+            ct.clock.leap(1, SECONDS);
+        }
+
+        sut = ct.execute(DistributionStrategy.EQUAL_POWER);
+
+        assertNull(sut.get(0).getPhaseSwitchDirection());
+        assertEquals(0, sut.get(0).getApplySetPointInAmpere());
+        assertEquals(0,
+                sut.get(0).getPhaseSwitchPowerBudgetInWatt());
+
+    }
+
+    @Test
+    void testTransitionBudgetSurplusStartAt1380W() {
+        final var history = new Types.History();
+
+        var ct = CalculateTester.generateControllers(1)
+                .set(0, c -> c
+                        .setMode(SURPLUS)
+                        .setState(EvseSingleState.CHARGE_PAUSED)
+                        .setHistory(history)
+                        .setPhaseSwitching(PhaseSwitching.AUTOMATIC)
+                        .setChargePointAbilities(cp -> cp
+                                .setIsEvConnected(true)
+                                .setApplySetPoint(new ApplySetPoint.Ability.Ampere(THREE_PHASE, 6, 16))
+                                .setPhaseSwitch(new io.openems.edge.evse.api.common.ApplyPhaseSwitch(
+                                        PhaseSwitchDirection.TO_SINGLE_PHASE,
+                                        new io.openems.edge.evse.api.common.ApplyPhaseSwitch.PhaseSwitchAbility.ManualWithoutZeroSetPoint(false, true),
+                                        new ApplySetPoint.Ability.Watt(SINGLE_PHASE, 1380, 3680),
+                                        true)))
+                        .setElectricVehicleAbilities(ev -> ev
+                                .setCanInterrupt(true)))
+                .sum(sum -> sum.withGridActivePower(-1380));
+
+        var sut = ct.execute(DistributionStrategy.EQUAL_POWER);
+
+        assertNull(sut.get(0).getPhaseSwitchDirection());
+        assertEquals(0, sut.get(0).getPhaseSwitchPowerBudgetInWatt());
+        assertEquals(0, sut.get(0).getApplySetPointInAmpere());
+
+        for (int i = 0; i < 30; i++) {
+            history.addEntry(ct.clock.instant(), 0, 0, 1380, true);
+            ct.clock.leap(1, SECONDS);
+        }
+
+        sut = ct.execute(DistributionStrategy.EQUAL_POWER);
+
+        assertEquals(PhaseSwitchDirection.TO_SINGLE_PHASE,
+                sut.get(0).getPhaseSwitchDirection());
+        assertEquals(0, sut.get(0).getApplySetPointInAmpere());
+        assertEquals(4140,
+                sut.get(0).getPhaseSwitchPowerBudgetInWatt());
+
+    }
+
 }

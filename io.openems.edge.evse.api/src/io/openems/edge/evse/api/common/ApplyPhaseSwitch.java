@@ -106,11 +106,17 @@ public record ApplyPhaseSwitch(PhaseSwitchDirection direction, PhaseSwitchAbilit
 			}
 		}
 
-		record ManualWithoutZeroSetPoint(boolean requiresActiveCharging) implements PhaseSwitchAbility {
+		record ManualWithoutZeroSetPoint(
+				boolean requiresActiveCharging,
+				boolean requiresTransitionPower) implements PhaseSwitchAbility {
 
-            public ManualWithoutZeroSetPoint() {
-                this(true);
-            }
+			public ManualWithoutZeroSetPoint() {
+				this(true, false);
+			}
+
+			public ManualWithoutZeroSetPoint(boolean requiresActiveCharging) {
+				this(requiresActiveCharging, false);
+			}
 
 			/**
 			 * Returns a {@link JsonSerializer} for {@link ManualWithoutZeroSetPoint}.
@@ -120,9 +126,11 @@ public record ApplyPhaseSwitch(PhaseSwitchDirection direction, PhaseSwitchAbilit
 			public static JsonSerializer<ManualWithoutZeroSetPoint> serializer() {
 				return jsonObjectSerializer(//
 						json -> new ManualWithoutZeroSetPoint(
-                            json.getOptionalBoolean("requiresActiveCharging").orElse(true)), //
+                            json.getOptionalBoolean("requiresActiveCharging").orElse(true),
+								json.getOptionalBoolean("requiresTransitionPower").orElse(false)), //
 						obj -> buildJsonObject() //
                             .addProperty("requiresActiveCharging", obj.requiresActiveCharging()) //
+								.addProperty("requiresTransitionPower", obj.requiresTransitionPower()) //
 								.build());
 			}
 		}

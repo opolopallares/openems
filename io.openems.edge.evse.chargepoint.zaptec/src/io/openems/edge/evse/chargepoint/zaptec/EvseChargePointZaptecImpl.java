@@ -670,7 +670,7 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                 int phases = single ? 3 : 1;
                 builder.setPhaseSwitch(new io.openems.edge.evse.api.common.ApplyPhaseSwitch(
                         single ? PhaseSwitchDirection.TO_THREE_PHASE : PhaseSwitchDirection.TO_SINGLE_PHASE,
-                        new io.openems.edge.evse.api.common.ApplyPhaseSwitch.PhaseSwitchAbility.ManualWithoutZeroSetPoint(false),
+                        new io.openems.edge.evse.api.common.ApplyPhaseSwitch.PhaseSwitchAbility.ManualWithoutZeroSetPoint(false, true),
                         new ApplySetPoint.Ability.Watt(
                                 single ? SingleOrThreePhase.THREE_PHASE : SingleOrThreePhase.SINGLE_PHASE,
                                 6 * 230 * phases, this.maxCurrent() * 230 * phases, 230 * phases),
@@ -711,8 +711,17 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
         // Limit charging current while phase switching is unresolved.
         // Never repeat the phase switch command while it is pending.
         final boolean phasePending = this.phaseTarget != -1;
-        if (phasePending) {
-            requested = Math.min(requested, 6);
+        final boolean phaseRequested = actions.phaseSwitch() != null;
+
+        // Both phase configurations must be covered during the transition.
+        final int transitionMinimumPower = 3 * 230 * 6;
+        final boolean transitionPowerAllowed =
+                actions.phaseSwitchPowerBudgetInWatt() >= transitionMinimumPower;
+
+        if (phasePending || phaseRequested) {
+            requested = transitionPowerAllowed
+                    ? Math.min(requested, 6)
+                    : 0;
         }
 
         if (!phasePending && actions.phaseSwitch() != null) {
@@ -722,7 +731,8 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                     this.canSwitchPhase());
         }
 
-        if (!phasePending && actions.phaseSwitch() != null && requested >= 6) {
+        if (!phasePending && phaseRequested
+                && transitionPowerAllowed && requested >= 6) {
             var direction = actions.phaseSwitch().direction();
             if (direction != null && this.canSwitchPhase()) {
                 int target = direction == PhaseSwitchDirection.TO_SINGLE_PHASE ? 1 : 4;

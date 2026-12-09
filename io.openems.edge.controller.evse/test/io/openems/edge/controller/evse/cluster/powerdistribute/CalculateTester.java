@@ -125,6 +125,10 @@ class CalculateTester {
 				return ((ApplySetPoint.Action.Watt) this.entry.actions().applySetPoint()).value();
 			}
 
+			protected int getPhaseSwitchPowerBudgetInWatt() {
+				return this.entry.actions().phaseSwitchPowerBudgetInWatt();
+			}
+
 			protected ApplyPhaseSwitch.PhaseSwitchDirection getPhaseSwitchDirection() {
 				final var phaseSwitch = this.entry.actions().phaseSwitch();
 				if (phaseSwitch == null) {

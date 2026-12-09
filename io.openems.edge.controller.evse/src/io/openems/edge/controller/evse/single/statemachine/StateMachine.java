@@ -10,6 +10,16 @@ public class StateMachine extends AbstractStateMachine<EvseSingleState, Context>
 		super(initialState);
 	}
 
+	/**
+	 * Returns whether the active phase transition requires a power budget.
+	 *
+	 * @return true for an active budget-controlled phase transition
+	 */
+	public boolean pendingPhaseSwitchRequiresTransitionPower() {
+		return this.getCurrentStateHandler() instanceof PhaseSwitchHandler handler
+				&& handler.requiresTransitionPower();
+	}
+
 	@Override
 	public StateHandler<EvseSingleState, Context> getStateHandler(EvseSingleState state) {
 		return switch (state) {

@@ -32,7 +32,8 @@ public class PowerDistribution {
 	private int calculateTotalSetPoint() {
 		int total = 0;
 		for (var entry : this.entries.getActiveEntries()) {
-			total += entry.setPointInWatt;
+			total += entry.setPointInWatt
+					+ entry.phaseSwitchReservedPowerInWatt;
 		}
 		return total;
 	}
@@ -46,6 +47,11 @@ public class PowerDistribution {
 	 * {@link DistributionStrategy}.
 	 */
 	public void distributeSurplusPower() {
+		for (var entry : this.entries.getAllEntries()) {
+			entry.phaseSwitchReservedPowerInWatt = 0;
+			entry.phaseSwitchPowerBudgetInWatt = 0;
+		}
+
 		this.initializeSetPoints();
 
 		var totalFixedPower = this.calculateTotalSetPoint();
@@ -64,6 +70,10 @@ public class PowerDistribution {
 	 */
 	public void applyRamp(PowerDistributionRamp ramp) {
 		for (var entry : this.entries.getActiveEntries()) {
+			if (entry.phaseSwitchBlocksRegularAllocation) {
+				entry.setPointInWatt = 0;
+				continue;
+			}
 			entry.setPointInWatt = ramp.getRampedSetPoint(entry);
 		}
 	}
@@ -90,6 +100,23 @@ public class PowerDistribution {
 	 */
 	protected void initializeSetPoints() {
 		for (var e : this.entries.getActiveEntries()) {
+			if (e.phaseSwitchBlocksRegularAllocation) {
+				e.setPointInWatt = 0;
+				continue;
+			}
+
+			if (e.phaseSwitchRequestedReservationInWatt > 0) {
+				e.setPointInWatt = 0;
+
+				final var reservationMode = e.getPhaseSwitchReservationMode();
+				if (reservationMode == Mode.MINIMUM || reservationMode == Mode.FORCE) {
+					e.phaseSwitchReservedPowerInWatt = e.phaseSwitchRequestedReservationInWatt;
+					e.phaseSwitchPowerBudgetInWatt = e.phaseSwitchRequestedPowerBudgetInWatt;
+				}
+
+				continue;
+			}
+
 			e.setPointInWatt = switch (e.mode) {
 			case MINIMUM -> e.applySetPoint.min();
 			case FORCE -> e.applySetPoint.max();
@@ -109,6 +136,25 @@ public class PowerDistribution {
 	protected int distributeSurplusMinPower(int distributablePower) {
 		var remaining = distributablePower;
 		for (var e : this.entries.getActiveEntries()) {
+			// Reserve target-phase power using the original requested mode.
+			if (e.phaseSwitchBlocksRegularAllocation) {
+				e.setPointInWatt = 0;
+				continue;
+			}
+
+			if (e.phaseSwitchRequestedReservationInWatt > 0) {
+				if (e.getPhaseSwitchReservationMode() != Mode.SURPLUS) {
+					continue;
+				}
+				var reservation = e.phaseSwitchRequestedReservationInWatt;
+				if (reservation <= remaining) {
+					e.phaseSwitchReservedPowerInWatt = reservation;
+					e.phaseSwitchPowerBudgetInWatt = e.phaseSwitchRequestedPowerBudgetInWatt;
+					remaining -= reservation;
+				}
+				continue;
+			}
+
 			if (!e.hasSurplus()) {
 				continue;
 			}

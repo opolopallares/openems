@@ -67,6 +67,7 @@ public abstract sealed class PhaseSwitchHandler extends StateHandler<EvseSingleS
 			if (context.mode == Mode.ZERO || context.reachedSessionLimit) {
 				context.applyAdjustedActions(b -> b
 						.setApplyZeroSetPoint()
+						.setPhaseSwitchPowerBudgetInWatt(0)
 						.setPhaseSwitch(null));
 				return context.reachedSessionLimit
 						? EvseSingleState.FINISHED_ENERGY_SESSION_LIMIT
@@ -124,13 +125,48 @@ public abstract sealed class PhaseSwitchHandler extends StateHandler<EvseSingleS
 		};
 	}
 
+	boolean requiresTransitionPower() {
+		return this.action != null
+				&& this.action.ability() instanceof ManualWithoutZeroSetPoint ability
+				&& ability.requiresTransitionPower();
+	}
+
+	private boolean hasTransitionPowerBudget(Context context) {
+		if (!this.requiresTransitionPower()) {
+			return true;
+		}
+
+		final var current = context.actions.abilities().applySetPoint();
+		final int minimumPower = current.toPower(current.min());
+
+		return minimumPower > 0
+				&& context.actions.phaseSwitchPowerBudgetInWatt() >= minimumPower;
+	}
+
+	private void applyTransitionZeroActions(Context context) {
+		context.applyAdjustedActions(b -> b
+				.setApplyZeroSetPoint()
+				.setPhaseSwitch(null));
+	}
+
 	private void applyEnsureChargeActions(Context context) {
+		if (!this.hasTransitionPowerBudget(context)) {
+			this.applyTransitionZeroActions(context);
+			return;
+		}
+
 		context.applyAdjustedActions(b -> b //
 				.setApplyMinSetPoint() //
 				.setPhaseSwitch(null));
 	}
 
 	private void applyManualPhaseSwitchActions(Context context, ApplyPhaseSwitch phaseSwitch) {
+		if (!this.hasTransitionPowerBudget(context)
+				|| (this.requiresTransitionPower() && phaseSwitch == null)) {
+			this.applyTransitionZeroActions(context);
+			return;
+		}
+
 		if (phaseSwitch == null
 				&& this.action.ability() instanceof ManualWithoutZeroSetPoint ability
 				&& !ability.requiresActiveCharging()) {
@@ -256,6 +292,8 @@ public abstract sealed class PhaseSwitchHandler extends StateHandler<EvseSingleS
 			if (direct) {
 				if (context.chargePoint.isPhaseSwitchPending()) {
 					this.applyEnsureChargeActions(context);
+				} else if (this.requiresTransitionPower()) {
+					this.applyTransitionZeroActions(context);
 				}
 				yield SubStateMachine.State.PHASE_SWITCH_MANUAL_WITHOUT_ZERO;
 			}

@@ -15,6 +15,30 @@ public class PowerDistributionEntry {
 
 	protected int setPointInWatt;
 
+	// Suppress regular allocation while a phase transition is blocked.
+	protected boolean phaseSwitchBlocksRegularAllocation;
+
+
+	// Requested target-phase reservation for this distribution cycle.
+	protected int phaseSwitchRequestedReservationInWatt;
+
+	// Requested mode before applying regular charging hysteresis.
+	protected Mode phaseSwitchReservationMode;
+
+	protected Mode getPhaseSwitchReservationMode() {
+		return this.phaseSwitchReservationMode != null
+				? this.phaseSwitchReservationMode : this.mode;
+	}
+
+	// Requested physical power during the phase transition.
+	protected int phaseSwitchRequestedPowerBudgetInWatt;
+
+	// Actual reservation granted by the power distributor.
+	protected int phaseSwitchReservedPowerInWatt;
+
+	// Actual transition power permitted during phase switching.
+	protected int phaseSwitchPowerBudgetInWatt;
+
 	public PowerDistributionEntry(PowerDistributionKey key, Status status, Mode mode, Integer activePower,
 			ApplySetPoint.Ability.Watt applySetPoint) {
 		this.key = key;
@@ -64,6 +88,11 @@ public class PowerDistributionEntry {
 				.add("mode", this.mode) //
 				.add("activePower", this.activePower) //
 				.add("setPointInWatt", this.setPointInWatt) //
+				.add("phaseSwitchBlocksRegularAllocation", this.phaseSwitchBlocksRegularAllocation) //
+				.add("phaseSwitchRequestedReservationInWatt", this.phaseSwitchRequestedReservationInWatt) //
+				.add("phaseSwitchRequestedPowerBudgetInWatt", this.phaseSwitchRequestedPowerBudgetInWatt) //
+				.add("phaseSwitchReservedPowerInWatt", this.phaseSwitchReservedPowerInWatt) //
+				.add("phaseSwitchPowerBudgetInWatt", this.phaseSwitchPowerBudgetInWatt) //
 				.toString();
 	}
 

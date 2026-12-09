@@ -387,6 +387,7 @@ class EvseChargePointZaptecImplTest {
             sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
                     .from(abilities)
                     .setApplySetPointInAmpere(16)
+                    .setPhaseSwitchPowerBudgetInWatt(4140)
                     .setPhaseSwitch(abilities.phaseSwitch())
                     .build());
 
@@ -547,6 +548,7 @@ class EvseChargePointZaptecImplTest {
             sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
                     .from(abilities)
                     .setApplySetPointInAmpere(16)
+                    .setPhaseSwitchPowerBudgetInWatt(4140)
                     .setPhaseSwitch(abilities.phaseSwitch())
                     .build());
 
@@ -679,6 +681,7 @@ class EvseChargePointZaptecImplTest {
             sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
                     .from(abilities)
                     .setApplySetPointInAmpere(16)
+                    .setPhaseSwitchPowerBudgetInWatt(4140)
                     .setPhaseSwitch(abilities.phaseSwitch())
                     .build());
 
@@ -783,6 +786,7 @@ class EvseChargePointZaptecImplTest {
             sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
                     .from(abilities)
                     .setApplySetPointInAmpere(16)
+                    .setPhaseSwitchPowerBudgetInWatt(4140)
                     .setPhaseSwitch(abilities.phaseSwitch())
                     .build());
 
@@ -817,6 +821,7 @@ class EvseChargePointZaptecImplTest {
                 sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
                         .from(sut.getChargePointAbilities())
                         .setApplySetPointInAmpere(16)
+                        .setPhaseSwitchPowerBudgetInWatt(4140)
                         .build());
 
                 for (int i = 0; i < 10; i++) {
@@ -835,6 +840,226 @@ class EvseChargePointZaptecImplTest {
 
                 assertEquals(6, json.get("availableCurrent").getAsInt());
             }
+
+            // Physical phase confirmation
+            zaptec.installation = INSTALLATION
+                    .replace("\"AvailableCurrent\": 0",
+                             "\"AvailableCurrent\": 6")
+                    .replace("\"AvailableCurrentPhase1\": 0",
+                             "\"AvailableCurrentPhase1\": 6")
+                    .replace("\"AvailableCurrentPhase2\": 0",
+                             "\"AvailableCurrentPhase2\": 6")
+                    .replace("\"AvailableCurrentPhase3\": 0",
+                             "\"AvailableCurrentPhase3\": 6")
+                    .replace("\"ThreeToOnePhaseSwitchCurrent\": 0",
+                             "\"ThreeToOnePhaseSwitchCurrent\": 32");
+
+            zaptec.chargerState = CHARGER_STATE
+                    .replace("\"ValueAsString\": \"4\"",
+                             "\"ValueAsString\": \"1\"")
+                    .replace("2026-12-08T12:00:00",
+                             "2026-12-08T12:01:10");
+
+            clock.leap(121, ChronoUnit.SECONDS);
+
+            sut.handleEvent(new Event(
+                    EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                    java.util.Map.of()));
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            test.next(new TestCase());
+
+            assertTrue(!sut.isPhaseSwitchPending());
+
+            assertEquals(SingleOrThreePhase.SINGLE_PHASE,
+                    sut.getChargePointAbilities().applySetPoint().phase());
+
+            sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
+                    .from(sut.getChargePointAbilities())
+                    .setApplySetPointInAmpere(16)
+                    .build());
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            final var lastWrite = com.google.gson.JsonParser
+                    .parseString(zaptec.writes.getLast())
+                    .getAsJsonObject();
+
+            assertEquals(16, lastWrite.get("availableCurrent").getAsInt());
+
+        } finally {
+            test.deactivate();
+        }
+    }
+
+
+    @Test
+    void testPhaseSwitchTransitionPowerBudget() throws Exception {
+        final var clock = createDummyClock();
+
+        final var http = DummyBridgeHttpBundle.of(
+                DummyBridgeHttpFactory.dummyBridgeHttpExecutor(
+                        clock, false));
+
+        final var zaptec = new SimulatedZaptec();
+        zaptec.register(http);
+
+        final var sut = new EvseChargePointZaptecImpl();
+
+        final var test = new ComponentTest(sut)
+                .addReference("componentManager",
+                        new DummyComponentManager(clock))
+                .addReference("httpBridgeFactory", http.factory())
+                .activate(MyConfig.create()
+                        .setId("evseChargePoint0")
+                        .setUsername("test-user")
+                        .setPassword("test-password")
+                        .setChargerId("test-charger")
+                        .setInstallationId("test-installation")
+                        .setReadOnly(false)
+                        .setStartWithExternalControl(false)
+                        .setPhaseSwitchEnabled(true)
+                        .setMaxCurrent(16)
+                        .build());
+
+        try {
+            clock.leap(301, ChronoUnit.SECONDS);
+
+            sut.handleEvent(new Event(
+                    EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                    java.util.Map.of()));
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            test.next(new TestCase());
+
+            final var abilities = sut.getChargePointAbilities();
+
+            assertTrue(abilities.phaseSwitch() != null);
+            assertTrue(abilities.phaseSwitch().currentlyAvailable());
+
+            // No phase switch without sufficient transition power.
+            for (int budget : new int[] {0, 4139}) {
+                final int writesBefore = zaptec.writes.size();
+
+                sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
+                        .from(abilities)
+                        .setApplySetPointInAmpere(16)
+                        .setPhaseSwitchPowerBudgetInWatt(budget)
+                        .setPhaseSwitch(abilities.phaseSwitch())
+                        .build());
+
+                for (int i = 0; i < 10; i++) {
+                    http.runTasksImmediately();
+                }
+
+                assertTrue(!sut.isPhaseSwitchPending());
+
+                for (int i = writesBefore; i < zaptec.writes.size(); i++) {
+                    final var write = com.google.gson.JsonParser
+                            .parseString(zaptec.writes.get(i))
+                            .getAsJsonObject();
+
+                    assertEquals(0, write.get("availableCurrent").getAsInt());
+                    assertTrue(!write.has("threeToOnePhaseSwitchCurrent"));
+                }
+
+                clock.leap(10, ChronoUnit.SECONDS);
+
+                sut.handleEvent(new Event(
+                        EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                        java.util.Map.of()));
+
+                for (int i = 0; i < 10; i++) {
+                    http.runTasksImmediately();
+                }
+
+                test.next(new TestCase());
+            }
+
+            final int writesBeforeSwitch = zaptec.writes.size();
+
+            sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
+                    .from(abilities)
+                    .setApplySetPointInAmpere(16)
+                    .setPhaseSwitchPowerBudgetInWatt(4140)
+                    .setPhaseSwitch(abilities.phaseSwitch())
+                    .build());
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            assertEquals(writesBeforeSwitch + 1, zaptec.writes.size());
+            assertTrue(sut.isPhaseSwitchPending());
+
+            final var firstWrite = com.google.gson.JsonParser
+                    .parseString(zaptec.writes.get(writesBeforeSwitch))
+                    .getAsJsonObject();
+
+            assertEquals(6, firstWrite.get("availableCurrent").getAsInt());
+            assertEquals(32, firstWrite
+                    .get("threeToOnePhaseSwitchCurrent").getAsInt());
+
+            // Budget disappears, remains insufficient, then returns.
+            for (int budget : new int[] {4140, 0, 4139, 4140, 0, 4140}) {
+                clock.leap(10, ChronoUnit.SECONDS);
+
+                sut.handleEvent(new Event(
+                        EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                        java.util.Map.of()));
+
+                for (int i = 0; i < 10; i++) {
+                    http.runTasksImmediately();
+                }
+
+                test.next(new TestCase());
+
+                final int writesBefore = zaptec.writes.size();
+
+                // Deliberately request 16 A to verify the driver-side guard.
+                sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
+                        .from(sut.getChargePointAbilities())
+                        .setApplySetPointInAmpere(16)
+                        .setPhaseSwitchPowerBudgetInWatt(budget)
+                        .build());
+
+                for (int i = 0; i < 10; i++) {
+                    http.runTasksImmediately();
+                }
+
+                assertTrue(sut.isPhaseSwitchPending());
+
+                final int expectedCurrent = budget >= 4140 ? 6 : 0;
+
+                final var lastWrite = com.google.gson.JsonParser
+                        .parseString(zaptec.writes.getLast())
+                        .getAsJsonObject();
+
+                assertEquals(expectedCurrent,
+                        lastWrite.get("availableCurrent").getAsInt());
+
+                // No repeated phase switch command during the transition.
+                for (int i = writesBefore; i < zaptec.writes.size(); i++) {
+                    final var write = com.google.gson.JsonParser
+                            .parseString(zaptec.writes.get(i))
+                            .getAsJsonObject();
+
+                    assertTrue(!write.has("threeToOnePhaseSwitchCurrent"));
+                    assertEquals(expectedCurrent,
+                            write.get("availableCurrent").getAsInt());
+                }
+            }
+
+            assertEquals(SingleOrThreePhase.THREE_PHASE,
+                    sut.getChargePointAbilities().applySetPoint().phase());
 
             // Physical phase confirmation
             zaptec.installation = INSTALLATION
@@ -943,6 +1168,7 @@ class EvseChargePointZaptecImplTest {
             sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
                     .from(abilities)
                     .setApplySetPointInAmpere(16)
+                    .setPhaseSwitchPowerBudgetInWatt(4140)
                     .setPhaseSwitch(abilities.phaseSwitch())
                     .build());
 
@@ -977,6 +1203,7 @@ class EvseChargePointZaptecImplTest {
                 sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
                         .from(sut.getChargePointAbilities())
                         .setApplySetPointInAmpere(16)
+                        .setPhaseSwitchPowerBudgetInWatt(4140)
                         .build());
 
                 for (int i = 0; i < 10; i++) {
@@ -1103,6 +1330,7 @@ class EvseChargePointZaptecImplTest {
             sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
                     .from(abilities)
                     .setApplySetPointInAmpere(16)
+                    .setPhaseSwitchPowerBudgetInWatt(4140)
                     .setPhaseSwitch(abilities.phaseSwitch())
                     .build());
 
@@ -1137,6 +1365,7 @@ class EvseChargePointZaptecImplTest {
                 sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
                         .from(sut.getChargePointAbilities())
                         .setApplySetPointInAmpere(16)
+                        .setPhaseSwitchPowerBudgetInWatt(4140)
                         .build());
 
                 for (int i = 0; i < 10; i++) {
@@ -1287,6 +1516,7 @@ class EvseChargePointZaptecImplTest {
             sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
                     .from(abilities)
                     .setApplySetPointInAmpere(16)
+                    .setPhaseSwitchPowerBudgetInWatt(4140)
                     .setPhaseSwitch(abilities.phaseSwitch())
                     .build());
 
@@ -1321,6 +1551,7 @@ class EvseChargePointZaptecImplTest {
                 sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
                         .from(sut.getChargePointAbilities())
                         .setApplySetPointInAmpere(16)
+                        .setPhaseSwitchPowerBudgetInWatt(4140)
                         .build());
 
                 for (int i = 0; i < 10; i++) {
@@ -1621,6 +1852,181 @@ class EvseChargePointZaptecImplTest {
     }
 
     @Test
+    void testPhaseSwitchHardTimeoutWithoutTransitionBudget() throws Exception {
+        final var clock = createDummyClock();
+
+        final var http = DummyBridgeHttpBundle.of(
+                DummyBridgeHttpFactory.dummyBridgeHttpExecutor(
+                        clock, false));
+
+        final var zaptec = new SimulatedZaptec();
+        zaptec.register(http);
+
+        final var sut = new EvseChargePointZaptecImpl();
+
+        final var test = new ComponentTest(sut)
+                .addReference("componentManager",
+                        new DummyComponentManager(clock))
+                .addReference("httpBridgeFactory", http.factory())
+                .activate(MyConfig.create()
+                        .setId("evseChargePoint0")
+                        .setUsername("test-user")
+                        .setPassword("test-password")
+                        .setChargerId("test-charger")
+                        .setInstallationId("test-installation")
+                        .setReadOnly(false)
+                        .setStartWithExternalControl(false)
+                        .setPhaseSwitchEnabled(true)
+                        .setMaxCurrent(16)
+                        .build());
+
+        try {
+            clock.leap(301, ChronoUnit.SECONDS);
+
+            sut.handleEvent(new Event(
+                    EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                    java.util.Map.of()));
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            test.next(new TestCase());
+
+            final var abilities = sut.getChargePointAbilities();
+
+            assertTrue(abilities.phaseSwitch() != null);
+            assertTrue(abilities.phaseSwitch().currentlyAvailable());
+
+            sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
+                    .from(abilities)
+                    .setApplySetPointInAmpere(16)
+                    .setPhaseSwitchPowerBudgetInWatt(4140)
+                    .setPhaseSwitch(abilities.phaseSwitch())
+                    .build());
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            assertEquals(1, zaptec.writes.size());
+            assertTrue(sut.isPhaseSwitchPending());
+
+            final var firstWrite = com.google.gson.JsonParser
+                    .parseString(zaptec.writes.get(0))
+                    .getAsJsonObject();
+
+            assertEquals(6, firstWrite.get("availableCurrent").getAsInt());
+            assertEquals(32, firstWrite
+                    .get("threeToOnePhaseSwitchCurrent").getAsInt());
+
+            // Transition budget is lost after the initial phase command.
+            for (int cycle = 0; cycle < 59; cycle++) {
+                clock.leap(10, ChronoUnit.SECONDS);
+
+                sut.handleEvent(new Event(
+                        EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                        java.util.Map.of()));
+
+                for (int i = 0; i < 10; i++) {
+                    http.runTasksImmediately();
+                }
+
+                test.next(new TestCase());
+
+                sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
+                        .from(sut.getChargePointAbilities())
+                        .setApplySetPointInAmpere(16)
+                        .setPhaseSwitchPowerBudgetInWatt(0)
+                        .build());
+
+                for (int i = 0; i < 10; i++) {
+                    http.runTasksImmediately();
+                }
+
+                assertTrue(sut.isPhaseSwitchPending());
+                assertTrue(!sut.isPhaseAbortLatched());
+
+                final var lastWrite = com.google.gson.JsonParser
+                        .parseString(zaptec.writes.getLast())
+                        .getAsJsonObject();
+
+                assertEquals(0, lastWrite.get("availableCurrent").getAsInt());
+            }
+
+            // All writes after the initial switch must request zero current.
+            for (int i = 1; i < zaptec.writes.size(); i++) {
+                final var write = com.google.gson.JsonParser
+                        .parseString(zaptec.writes.get(i))
+                        .getAsJsonObject();
+
+                assertEquals(0, write.get("availableCurrent").getAsInt());
+                assertTrue(!write.has("threeToOnePhaseSwitchCurrent"));
+            }
+
+            // The original hard timeout must still expire at 600 seconds.
+            clock.leap(10, ChronoUnit.SECONDS);
+
+            sut.handleEvent(new Event(
+                    EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                    java.util.Map.of()));
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            test.next(new TestCase());
+
+            assertTrue(sut.isPhaseAbortLatched());
+            assertTrue(sut.isPhaseSwitchPending());
+            assertTrue(!sut.getChargePointAbilities().isReadyForCharging());
+
+            final int writesAfterAbort = zaptec.writes.size();
+
+            // Even a restored budget and a stale phase request must not
+            // bypass the hard timeout latch.
+            for (int cycle = 0; cycle < 6; cycle++) {
+                clock.leap(10, ChronoUnit.SECONDS);
+
+                sut.handleEvent(new Event(
+                        EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                        java.util.Map.of()));
+
+                for (int i = 0; i < 10; i++) {
+                    http.runTasksImmediately();
+                }
+
+                test.next(new TestCase());
+
+                sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
+                        .from(abilities)
+                        .setApplySetPointInAmpere(16)
+                        .setPhaseSwitchPowerBudgetInWatt(4140)
+                        .setPhaseSwitch(abilities.phaseSwitch())
+                        .build());
+
+                for (int i = 0; i < 10; i++) {
+                    http.runTasksImmediately();
+                }
+
+                assertTrue(sut.isPhaseAbortLatched());
+                assertTrue(!sut.getChargePointAbilities().isReadyForCharging());
+            }
+
+            for (int i = writesAfterAbort; i < zaptec.writes.size(); i++) {
+                final var write = com.google.gson.JsonParser
+                        .parseString(zaptec.writes.get(i))
+                        .getAsJsonObject();
+
+                assertEquals(0, write.get("availableCurrent").getAsInt());
+            }
+
+        } finally {
+            test.deactivate();
+        }
+    }
+
+    @Test
     void testPhaseConfirmationAfterAbortDeadline() throws Exception {
         final var clock = createDummyClock();
 
@@ -1670,6 +2076,7 @@ class EvseChargePointZaptecImplTest {
             sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
                     .from(abilities)
                     .setApplySetPointInAmpere(16)
+                    .setPhaseSwitchPowerBudgetInWatt(4140)
                     .setPhaseSwitch(abilities.phaseSwitch())
                     .build());
 
@@ -1704,6 +2111,7 @@ class EvseChargePointZaptecImplTest {
                 sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
                         .from(sut.getChargePointAbilities())
                         .setApplySetPointInAmpere(16)
+                        .setPhaseSwitchPowerBudgetInWatt(4140)
                         .build());
 
                 for (int i = 0; i < 10; i++) {
@@ -1841,6 +2249,7 @@ class EvseChargePointZaptecImplTest {
             sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
                     .from(abilities)
                     .setApplySetPointInAmpere(16)
+                    .setPhaseSwitchPowerBudgetInWatt(4140)
                     .setPhaseSwitch(abilities.phaseSwitch())
                     .build());
 
@@ -1875,6 +2284,7 @@ class EvseChargePointZaptecImplTest {
                 sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
                         .from(sut.getChargePointAbilities())
                         .setApplySetPointInAmpere(16)
+                        .setPhaseSwitchPowerBudgetInWatt(4140)
                         .build());
 
                 for (int i = 0; i < 10; i++) {

@@ -600,6 +600,128 @@ class PhaseSwitchHandlerTest {
 		assertNull(chargePoint.getLastChargePointActions().phaseSwitch());
 	}
 
+	@Test
+	void testDirectPhaseSwitchWithTransitionPowerBudget() {
+		final var clock = createDummyClock();
+		final var singleSut = generateSingleSut(clock, 0,
+				config -> config.setLogVerbosity(LogVerbosity.DEBUG_LOG));
+		final var ctrl = singleSut.ctrlSingle();
+		final var mode = ctrl.getParams().mode();
+		final var chargePoint = singleSut.chargePoint();
+
+		final var phaseSwitch = new ApplyPhaseSwitch(
+				PhaseSwitchDirection.TO_SINGLE_PHASE,
+				new PhaseSwitchAbility.ManualWithoutZeroSetPoint(false, true),
+				new ApplySetPoint.Ability.Watt(SINGLE_PHASE, 1380, 3680));
+
+		chargePoint.withActivePower(0);
+		chargePoint.withChargePointAbilities(ChargePointAbilities.create()
+				.setIsEvConnected(true)
+				.setIsReadyForCharging(true)
+				.setApplySetPoint(new ApplySetPoint.Ability.Ampere(THREE_PHASE, 6, 16))
+				.setPhaseSwitch(phaseSwitch)
+				.build());
+
+		var idle = ChargePointActions.from(chargePoint.getChargePointAbilities())
+				.setApplySetPointInAmpere(0)
+				.build();
+
+		for (int i = 0; i < 5; i++) {
+			ctrl.apply(mode, idle);
+		}
+
+		chargePoint.withActivePower(4140);
+		clock.leap(16, SECONDS);
+		ctrl.apply(mode, idle);
+		chargePoint.withActivePower(0);
+		ctrl.apply(mode, idle);
+
+		assertFalse(ctrl.getParams().pendingPhaseSwitchRequiresTransitionPower());
+
+		var request = ChargePointActions.from(chargePoint.getChargePointAbilities())
+				.setApplySetPointInAmpere(0)
+				.setPhaseSwitchPowerBudgetInWatt(4140)
+				.setPhaseSwitch(phaseSwitch)
+				.build();
+
+		for (int i = 0; i < 5; i++) {
+			ctrl.apply(mode, request);
+		}
+
+		var sent = chargePoint.getLastChargePointActions();
+		assertEquals(6, sent.applySetPoint().value());
+		assertEquals(PhaseSwitchDirection.TO_SINGLE_PHASE,
+				sent.phaseSwitch().direction());
+
+		assertEquals(4140, sent.phaseSwitchPowerBudgetInWatt());
+		assertTrue(ctrl.getParams().pendingPhaseSwitchRequiresTransitionPower());
+
+		chargePoint.withPhaseSwitchPending(true);
+
+		// Fresh allocation on every cycle, including loss and recovery.
+		for (int budget : new int[] {4140, 0, 4139, 4140, 0, 4140}) {
+			clock.leap(10, SECONDS);
+
+			var pendingActions = ChargePointActions.from(chargePoint.getChargePointAbilities())
+					.setApplySetPointInAmpere(0)
+					.setPhaseSwitchPowerBudgetInWatt(budget)
+					.build();
+
+			ctrl.apply(mode, pendingActions);
+
+			var actual = chargePoint.getLastChargePointActions();
+
+			assertEquals(budget >= 4140 ? 6 : 0,
+					actual.applySetPoint().value());
+			assertEquals(budget, actual.phaseSwitchPowerBudgetInWatt());
+			assertNull(actual.phaseSwitch());
+			assertTrue(ctrl.debugLog().contains("PhaseSwitchToSinglePhase"));
+			assertTrue(ctrl.getParams().pendingPhaseSwitchRequiresTransitionPower());
+		}
+
+		chargePoint.withChargePointAbilities(ChargePointAbilities.create()
+				.setIsEvConnected(true)
+				.setIsReadyForCharging(true)
+				.setApplySetPoint(new ApplySetPoint.Ability.Ampere(SINGLE_PHASE, 6, 16))
+				.build());
+
+		// Physical target phase reached, but not yet confirmed by the driver.
+		for (int budget : new int[] {0, 4140, 0, 4140}) {
+			clock.leap(10, SECONDS);
+
+			var pendingActions = ChargePointActions.from(chargePoint.getChargePointAbilities())
+					.setApplySetPointInAmpere(0)
+					.setPhaseSwitchPowerBudgetInWatt(budget)
+					.build();
+
+			ctrl.apply(mode, pendingActions);
+
+			var actual = chargePoint.getLastChargePointActions();
+
+			assertEquals(budget > 0 ? 6 : 0,
+					actual.applySetPoint().value());
+			assertNull(actual.phaseSwitch());
+			assertTrue(ctrl.debugLog().contains("PhaseSwitchToSinglePhase"));
+			assertTrue(ctrl.getParams().pendingPhaseSwitchRequiresTransitionPower());
+		}
+
+		var normal = ChargePointActions.from(chargePoint.getChargePointAbilities())
+				.setApplySetPointInAmpere(16)
+				.build();
+
+		chargePoint.withPhaseSwitchPending(false);
+		chargePoint.withActivePower(1380);
+		clock.leap(5, SECONDS);
+
+		ctrl.apply(mode, normal);
+		ctrl.apply(mode, normal);
+
+		assertDebugLog(ctrl, "Mode:Minimum|Charging");
+		assertFalse(ctrl.getParams().pendingPhaseSwitchRequiresTransitionPower());
+		assertEquals(16, chargePoint.getLastChargePointActions().applySetPoint().value());
+		assertNull(chargePoint.getLastChargePointActions().phaseSwitch());
+	}
+
 	private static void assertDebugLog(ControllerEvseSingleImpl ctrl, String string) {
 		ctrl.channel(ControllerEvseSingle.ChannelId.ACTUAL_MODE).nextProcessImage();
 		var actual = ctrl.debugLog();

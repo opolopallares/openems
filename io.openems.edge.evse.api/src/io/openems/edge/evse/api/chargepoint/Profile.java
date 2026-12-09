@@ -93,18 +93,18 @@ public final class Profile {
 
 			public Builder setPhaseSwitchManualWithoutZeroSetPoint(PhaseSwitchDirection direction,
 					ApplySetPoint.Ability.Watt oppositePhaseApplySetPoint) {
-                return this.setPhaseSwitchManualWithoutZeroSetPoint(
-                        direction, oppositePhaseApplySetPoint, true);
-            }
+				return this.setPhaseSwitchManualWithoutZeroSetPoint(
+						direction, oppositePhaseApplySetPoint, true);
+			}
 
-            public Builder setPhaseSwitchManualWithoutZeroSetPoint(
-                    PhaseSwitchDirection direction,
-                    ApplySetPoint.Ability.Watt oppositePhaseApplySetPoint,
-                    boolean requiresActiveCharging) {
-                return this.setPhaseSwitch(new ApplyPhaseSwitch(direction,
-                        new PhaseSwitchAbility.ManualWithoutZeroSetPoint(requiresActiveCharging),
-                        oppositePhaseApplySetPoint));
-            }
+			public Builder setPhaseSwitchManualWithoutZeroSetPoint(
+					PhaseSwitchDirection direction,
+					ApplySetPoint.Ability.Watt oppositePhaseApplySetPoint,
+					boolean requiresActiveCharging) {
+				return this.setPhaseSwitch(new ApplyPhaseSwitch(direction,
+						new PhaseSwitchAbility.ManualWithoutZeroSetPoint(requiresActiveCharging),
+						oppositePhaseApplySetPoint));
+			}
 
 			public Builder setPhaseSwitch(ApplyPhaseSwitch applyPhaseSwitch) {
 				this.phaseSwitch = applyPhaseSwitch;
@@ -155,7 +155,16 @@ public final class Profile {
 	 * Declares the Actions for an {@link EvseChargePoint}.
 	 */
 	public static record ChargePointActions(ChargePointAbilities abilities, ApplySetPoint.Action applySetPoint,
-			ApplyPhaseSwitch phaseSwitch, Integer idealSetPointInWatt) {
+			ApplyPhaseSwitch phaseSwitch, Integer idealSetPointInWatt,
+			int phaseSwitchPowerBudgetInWatt) {
+
+		public ChargePointActions(ChargePointAbilities abilities,
+				ApplySetPoint.Action applySetPoint,
+				ApplyPhaseSwitch phaseSwitch,
+				Integer idealSetPointInWatt) {
+			this(abilities, applySetPoint, phaseSwitch,
+					idealSetPointInWatt, 0);
+		}
 
 		/**
 		 * Gets the {@link ApplySetPoint} in [A].
@@ -202,6 +211,7 @@ public final class Profile {
 			private ApplySetPoint.Action applySetPoint = null;
 			private ApplyPhaseSwitch phaseSwitch = null;
 			private Integer idealSetPointInWatt = null;
+			private int phaseSwitchPowerBudgetInWatt = 0;
 
 			private Builder(ChargePointAbilities abilities) {
 				this.abilities = abilities;
@@ -212,6 +222,13 @@ public final class Profile {
 				this.applySetPoint = actions.applySetPoint;
 				this.phaseSwitch = actions.phaseSwitch;
 				this.idealSetPointInWatt = actions.idealSetPointInWatt;
+				this.phaseSwitchPowerBudgetInWatt =
+						actions.phaseSwitchPowerBudgetInWatt;
+			}
+
+			public Builder setPhaseSwitchPowerBudgetInWatt(int power) {
+				this.phaseSwitchPowerBudgetInWatt = Math.max(0, power);
+				return this;
 			}
 
 			public Builder setIdealSetPointInWatt(int power) {
@@ -315,25 +332,25 @@ public final class Profile {
 
 			public Builder setPhaseSwitchManualWithoutZeroSetPoint(PhaseSwitchDirection direction,
 					ApplySetPoint.Ability.Watt oppositePhaseApplySetPoint) {
-                return this.setPhaseSwitchManualWithoutZeroSetPoint(
-                        direction, oppositePhaseApplySetPoint, true);
-            }
+				return this.setPhaseSwitchManualWithoutZeroSetPoint(
+						direction, oppositePhaseApplySetPoint, true);
+			}
 
-            public Builder setPhaseSwitchManualWithoutZeroSetPoint(
-                    PhaseSwitchDirection direction,
-                    ApplySetPoint.Ability.Watt oppositePhaseApplySetPoint,
-                    boolean requiresActiveCharging) {
-                return this.setPhaseSwitch(new ApplyPhaseSwitch(direction,
-                        new PhaseSwitchAbility.ManualWithoutZeroSetPoint(requiresActiveCharging),
-                        oppositePhaseApplySetPoint));
-            }
+			public Builder setPhaseSwitchManualWithoutZeroSetPoint(
+					PhaseSwitchDirection direction,
+					ApplySetPoint.Ability.Watt oppositePhaseApplySetPoint,
+					boolean requiresActiveCharging) {
+				return this.setPhaseSwitch(new ApplyPhaseSwitch(direction,
+						new PhaseSwitchAbility.ManualWithoutZeroSetPoint(requiresActiveCharging),
+						oppositePhaseApplySetPoint));
+			}
 
 			public ChargePointActions build() throws IllegalArgumentException {
 				if (this.applySetPoint == null) {
 					throw new IllegalArgumentException("ApplySetPoint is always required");
 				}
 				return new ChargePointActions(this.abilities, this.applySetPoint, this.phaseSwitch,
-						this.idealSetPointInWatt);
+						this.idealSetPointInWatt, this.phaseSwitchPowerBudgetInWatt);
 			}
 		}
 

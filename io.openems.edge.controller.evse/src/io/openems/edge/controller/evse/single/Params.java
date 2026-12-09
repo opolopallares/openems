@@ -60,8 +60,19 @@ public record Params(//
 		 * The CombinedAbilities of Charge-Point and Electric-Vehicle.
 		 */
 		CombinedAbilities combinedAbilities, //
-		UserEvents<EvseUserEventManager.RunContext, EvseUserEventManager.EshContext> userEvents //
+		UserEvents<EvseUserEventManager.RunContext, EvseUserEventManager.EshContext> userEvents, //
+		boolean pendingPhaseSwitchRequiresTransitionPower //
 ) {
+
+	public Params(String ctrlSingleId, String chargePointId, Mode mode,
+			Integer activePower, ChargeSession chargeSession, Integer sessionEnergyLimit,
+			History history, EvseSingleState state, PhaseSwitching phaseSwitching,
+			CombinedAbilities combinedAbilities,
+			UserEvents<EvseUserEventManager.RunContext, EvseUserEventManager.EshContext> userEvents) {
+		this(ctrlSingleId, chargePointId, mode, activePower, chargeSession,
+				sessionEnergyLimit, history, state, phaseSwitching,
+				combinedAbilities, userEvents, false);
+	}
 
 	/**
 	 * Return if it's currently possible to do a phase switch.
@@ -140,7 +151,8 @@ public record Params(//
 					json.getOptionalEnum("state", EvseSingleState.class).orElse(null),
 					json.getEnum("phaseSwitching", PhaseSwitching.class), //
 					combinedAbilities, //
-					eventManager); //
+					eventManager,
+					json.getOptionalBoolean("pendingPhaseSwitchRequiresTransitionPower").orElse(false)); //
 		}, obj -> {
 			return buildJsonObject() //
 					.addProperty("ctrlSingleId", obj.ctrlSingleId) //
@@ -152,6 +164,8 @@ public record Params(//
 					.addProperty("history", "") // TODO
 					.addProperty("state", obj.state) //
 					.addProperty("phaseSwitching", obj.phaseSwitching) //
+					.addProperty("pendingPhaseSwitchRequiresTransitionPower",
+							obj.pendingPhaseSwitchRequiresTransitionPower) //
 					.add("combinedAbilities", CombinedAbilities.serializer().serialize(obj.combinedAbilities)) //
 					.build();
 		});

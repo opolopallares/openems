@@ -173,6 +173,17 @@ public class Types {
 		 * @param now current timestamp
 		 * @return true if cooldown is active; else false
 		 */
+		/**
+		 * Checks the cooldown without modifying history.
+		 *
+		 * @param now current timestamp
+		 * @return true if cooldown is active
+		 */
+		public synchronized boolean hasActiveAutomaticPhaseSwitchCooldown(Instant now) {
+			return this.automaticPhaseSwitchCooldownUntil != null
+					&& now.isBefore(this.automaticPhaseSwitchCooldownUntil);
+		}
+
 		public synchronized boolean isAutomaticPhaseSwitchInCooldown(Instant now) {
 			this.cleanupAutomaticPhaseSwitchCooldown(now);
 			return this.automaticPhaseSwitchCooldownUntil != null;

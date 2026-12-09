@@ -175,7 +175,8 @@ public class ControllerEvseSingleImpl extends AbstractOpenemsComponent
 		return new Params(this.id(), this.config.chargePoint_id(), this.config.mode(), activePower, //
 				this.chargeSessionManager.getCurrentSession(), sessionEnergyLimit, //
 				this.history, this.stateMachine.getCurrentState(), this.config.phaseSwitching(), combinedAbilities,
-				this.userEventManager.createSnapshot());
+				this.userEventManager.createSnapshot(),
+				this.stateMachine.pendingPhaseSwitchRequiresTransitionPower());
 	}
 
 	@Override

@@ -160,6 +160,8 @@ public class TestUtils {
 		private PhaseSwitching phaseSwitching = PhaseSwitching.DISABLE;
 		private Consumer<CombinedAbilities.Builder> combinedAbilitiesCallback;
 		private EvseSingleState state;
+		private boolean pendingPhaseSwitchRequiresTransitionPower;
+
 		private JSCalendar.Tasks<StoredUserEvent.GenericPayload> tasks;
 
 		public CtrlBuilder(Clock clock) {
@@ -243,6 +245,11 @@ public class TestUtils {
 			return this;
 		}
 
+		public CtrlBuilder setPendingPhaseSwitchRequiresTransitionPower(boolean value) {
+			this.pendingPhaseSwitchRequiresTransitionPower = value;
+			return this;
+		}
+
 		public DummyControllerEvseSingle build() {
 			var combinedAbilities = CombinedAbilities.createFrom(this.chargePointAbilities.build(),
 					this.electricVehicleAbilities.build());
@@ -257,7 +264,8 @@ public class TestUtils {
 
 			var params = new Params(this.ctrlSingleId, this.chargePointId, this.mode, this.activePower,
 					this.chargeSession, this.sessionEnergyLimit, this.history, this.state, this.phaseSwitching,
-					builtCombinedAbilities, userEventManager);
+					builtCombinedAbilities, userEventManager,
+					this.pendingPhaseSwitchRequiresTransitionPower);
 
 			var ctrl = new DummyControllerEvseSingle(this.ctrlSingleId) //
 					.withParams(params);

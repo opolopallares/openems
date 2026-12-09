@@ -30,6 +30,7 @@ import io.openems.edge.controller.evse.single.ControllerEvseSingle;
 import io.openems.edge.controller.evse.single.EvseSingleState;
 import io.openems.edge.controller.evse.single.Mode;
 import io.openems.edge.controller.evse.single.Params;
+import io.openems.edge.controller.evse.single.PhaseSwitching;
 import io.openems.edge.evse.api.chargepoint.Profile;
 import io.openems.edge.evse.api.common.ApplyPhaseSwitch;
 import io.openems.edge.evse.api.common.ApplySetPoint;
@@ -127,31 +128,18 @@ public class EvsePowerDistributionManager {
 	 * @return ordered distribution results per EVSE parameter set
 	 */
 	public ImmutableList<PowerDistributionResult> runPowerDistribution() {
-		final var setPointEntries = mapEntriesToMap(this.runSetPointPowerDistribution());
 		final var idealSetPointEntries = mapEntriesToMap(
 				this.runPowerDistribution(this.createEntriesForIdealSetPoint()));
-	for (var p : this.allParams) {
-    var id = p.params().ctrlSingleId();
-    LOG.info(
-        "EVSE DEBUG: id={} mode={} state={} ready={} "
-        + "fullyCharged={} maxPower={} status={} "
-        + "setPoint={} idealSetPoint={}",
-        id,
-        p.mode(),
-        p.params().state(),
-        p.params().combinedAbilities().isReadyForCharging(),
-        p.params().history().getAppearsToBeFullyCharged(),
-        p.options().maxPower(),
-        setPointEntries.get(id).status,
-        setPointEntries.get(id).getSetPointInWatt(),
-        idealSetPointEntries.get(id).getSetPointInWatt());
-}
+		final var setPointEntries = mapEntriesToMap(
+				this.runSetPointPowerDistribution(idealSetPointEntries));
 
 		final var result = ImmutableList.<PowerDistributionResult>builder();
 		for (var params : this.allParams) {
 			result.add(new PowerDistributionResult(params, //
 					setPointEntries.get(params.params().ctrlSingleId()).setPointInWatt, //
-					idealSetPointEntries.get(params.params().ctrlSingleId()).setPointInWatt //
+					idealSetPointEntries.get(params.params().ctrlSingleId()).setPointInWatt, //
+					setPointEntries.get(params.params().ctrlSingleId()).phaseSwitchReservedPowerInWatt, //
+					setPointEntries.get(params.params().ctrlSingleId()).phaseSwitchPowerBudgetInWatt //
 			));
 		}
 		return result.build();
@@ -183,8 +171,10 @@ public class EvsePowerDistributionManager {
 		return result;
 	}
 
-	private PowerDistributionEntries runSetPointPowerDistribution() {
+	private PowerDistributionEntries runSetPointPowerDistribution(
+			Map<String, PowerDistributionEntry> idealSetPointEntries) {
 		var entries = this.createEntriesForSetPoint();
+		this.requestPhaseSwitchReservations(entries, idealSetPointEntries);
 
 		var powerDistribution = new PowerDistribution(entries, this.distributionStrategy,
 				this.excessPowerSupplier.getTotalExcessPower(entries.getTotalActivePower()));
@@ -196,6 +186,148 @@ public class EvsePowerDistributionManager {
 		}
 
 		return entries;
+	}
+
+	private void requestPhaseSwitchReservations(
+			PowerDistributionEntries entries,
+			Map<String, PowerDistributionEntry> idealSetPointEntries) {
+		final var actualEntries = mapEntriesToMap(entries);
+		final var now = this.clock.instant();
+
+		for (var runParams : this.allParams) {
+			final var params = runParams.params();
+			final var entry = actualEntries.get(params.ctrlSingleId());
+			final var ideal = idealSetPointEntries.get(params.ctrlSingleId());
+			final var ability = params.combinedAbilities().phaseSwitch();
+
+			final var state = params.state();
+			final boolean pending = state == EvseSingleState.PHASE_SWITCH_TO_SINGLE_PHASE
+					|| state == EvseSingleState.PHASE_SWITCH_TO_THREE_PHASE;
+
+			final boolean requiresTransitionPower = ability != null
+					&& ability.ability() instanceof ApplyPhaseSwitch.PhaseSwitchAbility.ManualWithoutZeroSetPoint direct
+					&& direct.requiresTransitionPower();
+
+			// Keep regular allocation blocked even if the current capability
+			// disappears during an already initiated budget-controlled transition.
+			if (entry != null && pending
+					&& (params.pendingPhaseSwitchRequiresTransitionPower()
+							|| requiresTransitionPower)) {
+				entry.phaseSwitchBlocksRegularAllocation = true;
+			}
+
+			if (entry != null && !pending && requiresTransitionPower
+					&& runParams.mode() != Mode.ZERO) {
+				final var currentPhase = params.combinedAbilities().applySetPoint().phase();
+
+				final boolean wrongPhase = switch (params.phaseSwitching()) {
+				case FORCE_SINGLE_PHASE ->
+					currentPhase == Phase.SingleOrThreePhase.THREE_PHASE;
+				case FORCE_THREE_PHASE ->
+					currentPhase == Phase.SingleOrThreePhase.SINGLE_PHASE;
+				case AUTOMATIC ->
+					state == EvseSingleState.CHARGE_PAUSED
+							&& ability.direction() == (runParams.mode().isSurplusOrMinimum()
+									? ApplyPhaseSwitch.PhaseSwitchDirection.TO_SINGLE_PHASE
+									: ApplyPhaseSwitch.PhaseSwitchDirection.TO_THREE_PHASE);
+				case DISABLE -> false;
+				};
+
+				if (wrongPhase) {
+					entry.phaseSwitchBlocksRegularAllocation = true;
+				}
+			}
+
+			if (entry == null || ideal == null
+					|| entry.status != PowerDistributionEntry.Status.ACTIVE
+					|| runParams.mode() == Mode.ZERO
+					|| !params.combinedAbilities().chargePointAbilities().isEvConnected()
+					|| !requiresTransitionPower) {
+				continue;
+			}
+
+			if (params.sessionEnergyLimit() != null
+					&& params.chargeSession().getChargedWh() >= params.sessionEnergyLimit()) {
+				continue;
+			}
+
+			final var requirement = this.determinePhaseSwitchPowerRequirement(runParams);
+			if (requirement == null) {
+				continue;
+			}
+
+			int reservation = requirement.reservationInWatt();
+
+			if (pending) {
+				final var targetPhase = state == EvseSingleState.PHASE_SWITCH_TO_SINGLE_PHASE
+						? Phase.SingleOrThreePhase.SINGLE_PHASE
+						: Phase.SingleOrThreePhase.THREE_PHASE;
+
+				final var current = params.combinedAbilities().applySetPoint();
+				final var target = current.phase() == targetPhase
+						? current : ability.oppositePhaseApplySetPoint();
+
+				if (target == null || target.phase() != targetPhase || target.min() <= 0) {
+					continue;
+				}
+
+				reservation = target.toPower(target.min());
+			} else {
+				final var evaluation = new EvsePowerDistributionApplyHandler(
+						new PowerDistributionResult(runParams, 0, ideal.setPointInWatt),
+						null, now, null, this.logVerbosity);
+
+				if (evaluation.determineTransitionPowerSwitch(this::canStartPreferredPhase) == null) {
+					continue;
+				}
+			}
+
+			// Valid transition request: the reservation logic now controls
+			// allocation instead of the regular charging set-point.
+			entry.phaseSwitchBlocksRegularAllocation = false;
+			entry.phaseSwitchReservationMode = runParams.mode();
+			entry.phaseSwitchRequestedReservationInWatt = reservation;
+			entry.phaseSwitchRequestedPowerBudgetInWatt = requirement.transitionPowerInWatt();
+		}
+	}
+
+	private record PhaseSwitchPowerRequirement(
+			int reservationInWatt,
+			int transitionPowerInWatt) {
+	}
+
+	private PhaseSwitchPowerRequirement determinePhaseSwitchPowerRequirement(
+			RunParams params) {
+		final var combined = params.params().combinedAbilities();
+		final var ability = combined.phaseSwitch();
+
+		if (ability == null
+				|| !(ability.ability() instanceof ApplyPhaseSwitch.PhaseSwitchAbility.ManualWithoutZeroSetPoint direct)
+				|| !direct.requiresTransitionPower()
+				|| ability.oppositePhaseApplySetPoint() == null) {
+			return null;
+		}
+
+		final var current = combined.applySetPoint();
+		final var target = ability.oppositePhaseApplySetPoint();
+
+		final int currentMin = current.toPower(current.min());
+		final int targetMin = target.toPower(target.min());
+
+		if (currentMin <= 0 || targetMin <= 0
+				|| current.min() > current.max()
+				|| target.min() > target.max()) {
+			return null;
+		}
+
+		final int transitionPower = Math.max(currentMin, targetMin);
+		final var maxPower = params.options().maxPower();
+
+		if (maxPower != null && transitionPower > maxPower) {
+			return null;
+		}
+
+		return new PhaseSwitchPowerRequirement(targetMin, transitionPower);
 	}
 
 	protected PowerDistributionEntries createEntriesForSetPoint() {

@@ -7,6 +7,17 @@ public class EvNotConnectedHandler extends StateHandler<EvseSingleState, Context
 
 	@Override
 	public EvseSingleState runAndGetNextState(Context context) {
+		if (context.actions.abilities().requiresAllocatedPowerForStart()) {
+			context.applyAdjustedActions(a -> a
+					.setCorrectApplySetPointByWatt(0)
+					.setPhaseSwitch(null)
+					.setPhaseSwitchPowerBudgetInWatt(0));
+
+			return context.actions.abilities().isEvConnected()
+					? EvseSingleState.UNDEFINED
+					: EvseSingleState.EV_NOT_CONNECTED;
+		}
+
 		// Allow charge with minimum power
 		context.applyMinSetPointActions();
 

@@ -860,7 +860,7 @@ class EvseChargePointZaptecImplTest {
                     .replace("2026-12-08T12:00:00",
                              "2026-12-08T12:01:10");
 
-            clock.leap(121, ChronoUnit.SECONDS);
+            clock.leap(10, ChronoUnit.SECONDS);
 
             sut.handleEvent(new Event(
                     EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
@@ -877,14 +877,328 @@ class EvseChargePointZaptecImplTest {
             assertEquals(SingleOrThreePhase.SINGLE_PHASE,
                     sut.getChargePointAbilities().applySetPoint().phase());
 
+            final java.util.function.IntConsumer applyCurrent = amps -> {
+                sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
+                        .from(sut.getChargePointAbilities())
+                        .setApplySetPointInAmpere(amps)
+                        .build());
+
+                for (int i = 0; i < 10; i++) {
+                    http.runTasksImmediately();
+                }
+            };
+
+            final java.util.function.IntConsumer advance = seconds -> {
+                clock.leap(seconds, ChronoUnit.SECONDS);
+
+                sut.handleEvent(new Event(
+                        EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                        java.util.Map.of()));
+
+                for (int i = 0; i < 10; i++) {
+                    http.runTasksImmediately();
+                }
+            };
+
+            final int baseline = zaptec.writes.size();
+
+            // A failed update must respect retry backoff.
+            zaptec.failNextWrites = 1;
+            applyCurrent.accept(7);
+            assertEquals(baseline + 1, zaptec.writes.size());
+
+            applyCurrent.accept(7);
+            assertEquals(baseline + 1, zaptec.writes.size());
+
+            advance.accept(9);
+            test.next(new TestCase());
+            applyCurrent.accept(7);
+            assertEquals(baseline + 1, zaptec.writes.size());
+
+            advance.accept(1);
+            test.next(new TestCase());
+            applyCurrent.accept(7);
+            assertEquals(baseline + 2, zaptec.writes.size());
+            assertEquals(0, zaptec.failNextWrites);
+
+            // Multiple ramp updates within the acceleration window.
+            advance.accept(9);
+            test.next(new TestCase());
+            applyCurrent.accept(10);
+            assertEquals(baseline + 2, zaptec.writes.size());
+
+            advance.accept(1);
+            test.next(new TestCase());
+            applyCurrent.accept(10);
+            assertEquals(baseline + 3, zaptec.writes.size());
+
+            advance.accept(10);
+            test.next(new TestCase());
+            applyCurrent.accept(13);
+            assertEquals(baseline + 4, zaptec.writes.size());
+
+            advance.accept(10);
+            test.next(new TestCase());
+            applyCurrent.accept(16);
+            assertEquals(baseline + 5, zaptec.writes.size());
+
+            // At 60 seconds the acceleration window expires.
+            advance.accept(20);
+            test.next(new TestCase());
+            applyCurrent.accept(12);
+            assertEquals(baseline + 5, zaptec.writes.size());
+
+            // Normal throttling is measured from the last write.
+            advance.accept(99);
+            test.next(new TestCase());
+            applyCurrent.accept(12);
+            assertEquals(baseline + 5, zaptec.writes.size());
+
+            advance.accept(1);
+            test.next(new TestCase());
+            applyCurrent.accept(12);
+            assertEquals(baseline + 6, zaptec.writes.size());
+
+            // Verify the actual transmitted currents.
+            final int[] expected = {7, 7, 10, 13, 16, 12};
+
+            for (int i = 0; i < expected.length; i++) {
+                final var json = com.google.gson.JsonParser
+                        .parseString(zaptec.writes.get(baseline + i))
+                        .getAsJsonObject();
+
+                assertEquals(expected[i],
+                        json.get("availableCurrent").getAsInt());
+            }
+
+        } finally {
+            test.deactivate();
+        }
+    }
+
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"STOP", "SUSPEND", "EXTERNAL"})
+    void testPostPhaseAccelerationSafety(String scenario) throws Exception {
+        final var clock = createDummyClock();
+
+        final var http = DummyBridgeHttpBundle.of(
+                DummyBridgeHttpFactory.dummyBridgeHttpExecutor(
+                        clock, false));
+
+        final var zaptec = new SimulatedZaptec();
+        zaptec.register(http);
+
+        final var sut = new EvseChargePointZaptecImpl();
+
+        final var test = new ComponentTest(sut)
+                .addReference("componentManager",
+                        new DummyComponentManager(clock))
+                .addReference("httpBridgeFactory", http.factory())
+                .activate(MyConfig.create()
+                        .setId("evseChargePoint0")
+                        .setUsername("test-user")
+                        .setPassword("test-password")
+                        .setChargerId("test-charger")
+                        .setInstallationId("test-installation")
+                        .setReadOnly(false)
+                        .setStartWithExternalControl(false)
+                        .setPhaseSwitchEnabled(true)
+                        .setMaxCurrent(16)
+                        .build());
+
+        try {
+            clock.leap(301, ChronoUnit.SECONDS);
+
+            sut.handleEvent(new Event(
+                    EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                    java.util.Map.of()));
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            test.next(new TestCase());
+
+            final var abilities = sut.getChargePointAbilities();
+
+            assertTrue(abilities.phaseSwitch() != null);
+            assertTrue(abilities.phaseSwitch().currentlyAvailable());
+
             sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
-                    .from(sut.getChargePointAbilities())
+                    .from(abilities)
                     .setApplySetPointInAmpere(16)
+                    .setPhaseSwitchPowerBudgetInWatt(4140)
+                    .setPhaseSwitch(abilities.phaseSwitch())
                     .build());
 
             for (int i = 0; i < 10; i++) {
                 http.runTasksImmediately();
             }
+
+            assertEquals(1, zaptec.writes.size());
+            assertTrue(sut.isPhaseSwitchPending());
+
+            final var firstWrite = com.google.gson.JsonParser
+                    .parseString(zaptec.writes.get(0))
+                    .getAsJsonObject();
+
+            assertEquals(6, firstWrite.get("availableCurrent").getAsInt());
+            assertEquals(32, firstWrite
+                    .get("threeToOnePhaseSwitchCurrent").getAsInt());
+
+            for (int cycle = 0; cycle < 6; cycle++) {
+                clock.leap(10, ChronoUnit.SECONDS);
+
+                sut.handleEvent(new Event(
+                        EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                        java.util.Map.of()));
+
+                for (int i = 0; i < 10; i++) {
+                    http.runTasksImmediately();
+                }
+
+                test.next(new TestCase());
+
+                sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
+                        .from(sut.getChargePointAbilities())
+                        .setApplySetPointInAmpere(16)
+                        .setPhaseSwitchPowerBudgetInWatt(4140)
+                        .build());
+
+                for (int i = 0; i < 10; i++) {
+                    http.runTasksImmediately();
+                }
+
+                assertTrue(sut.isPhaseSwitchPending());
+            }
+
+            assertEquals(SingleOrThreePhase.THREE_PHASE,
+                    sut.getChargePointAbilities().applySetPoint().phase());
+
+            for (String body : zaptec.writes) {
+                final var json = com.google.gson.JsonParser
+                        .parseString(body).getAsJsonObject();
+
+                assertEquals(6, json.get("availableCurrent").getAsInt());
+            }
+
+            // Physical phase confirmation
+            zaptec.installation = INSTALLATION
+                    .replace("\"AvailableCurrent\": 0",
+                             "\"AvailableCurrent\": 6")
+                    .replace("\"AvailableCurrentPhase1\": 0",
+                             "\"AvailableCurrentPhase1\": 6")
+                    .replace("\"AvailableCurrentPhase2\": 0",
+                             "\"AvailableCurrentPhase2\": 6")
+                    .replace("\"AvailableCurrentPhase3\": 0",
+                             "\"AvailableCurrentPhase3\": 6")
+                    .replace("\"ThreeToOnePhaseSwitchCurrent\": 0",
+                             "\"ThreeToOnePhaseSwitchCurrent\": 32");
+
+            zaptec.chargerState = CHARGER_STATE
+                    .replace("\"ValueAsString\": \"4\"",
+                             "\"ValueAsString\": \"1\"")
+                    .replace("2026-12-08T12:00:00",
+                             "2026-12-08T12:01:10");
+
+            clock.leap(10, ChronoUnit.SECONDS);
+
+            sut.handleEvent(new Event(
+                    EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                    java.util.Map.of()));
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            test.next(new TestCase());
+
+            assertTrue(!sut.isPhaseSwitchPending());
+
+            assertEquals(SingleOrThreePhase.SINGLE_PHASE,
+                    sut.getChargePointAbilities().applySetPoint().phase());
+
+            final java.util.function.IntConsumer applyCurrent = amps -> {
+                sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
+                        .from(sut.getChargePointAbilities())
+                        .setApplySetPointInAmpere(amps)
+                        .build());
+
+                for (int i = 0; i < 10; i++) {
+                    http.runTasksImmediately();
+                }
+            };
+
+            final java.util.function.IntConsumer advance = seconds -> {
+                clock.leap(seconds, ChronoUnit.SECONDS);
+
+                sut.handleEvent(new Event(
+                        EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                        java.util.Map.of()));
+
+                for (int i = 0; i < 10; i++) {
+                    http.runTasksImmediately();
+                }
+            };
+
+            final int baseline = zaptec.writes.size();
+
+            if ("STOP".equals(scenario)) {
+                zaptec.failNextWrites = 1;
+                applyCurrent.accept(16);
+                assertEquals(baseline + 1, zaptec.writes.size());
+                assertEquals(0, zaptec.failNextWrites);
+
+                // Stop must not be delayed by positive-current backoff.
+                applyCurrent.accept(0);
+                assertEquals(baseline + 2, zaptec.writes.size());
+
+                final var stop = com.google.gson.JsonParser
+                        .parseString(zaptec.writes.getLast())
+                        .getAsJsonObject();
+
+                assertEquals(0, stop.get("availableCurrent").getAsInt());
+
+                applyCurrent.accept(16);
+                assertEquals(baseline + 2, zaptec.writes.size());
+
+                return;
+            }
+
+            // Establish a successful write inside the acceleration window.
+            applyCurrent.accept(7);
+            assertEquals(baseline + 1, zaptec.writes.size());
+
+            switch (scenario) {
+            case "SUSPEND":
+                sut.setControlSuspended(true);
+                sut.setControlSuspended(false);
+                break;
+            case "EXTERNAL":
+                sut.setExternalControlActive(true);
+                sut.setExternalControlActive(false);
+                break;
+            default:
+                throw new AssertionError(scenario);
+            }
+
+            // Still inside the original acceleration window.
+            advance.accept(10);
+            test.next(new TestCase());
+            applyCurrent.accept(16);
+            assertEquals(baseline + 1, zaptec.writes.size());
+
+            // The normal 120-second interval must apply again.
+            advance.accept(109);
+            test.next(new TestCase());
+            applyCurrent.accept(16);
+            assertEquals(baseline + 1, zaptec.writes.size());
+
+            advance.accept(1);
+            test.next(new TestCase());
+            applyCurrent.accept(16);
+            assertEquals(baseline + 2, zaptec.writes.size());
 
             final var lastWrite = com.google.gson.JsonParser
                     .parseString(zaptec.writes.getLast())
@@ -1080,7 +1394,7 @@ class EvseChargePointZaptecImplTest {
                     .replace("2026-12-08T12:00:00",
                              "2026-12-08T12:01:10");
 
-            clock.leap(121, ChronoUnit.SECONDS);
+            clock.leap(10, ChronoUnit.SECONDS);
 
             sut.handleEvent(new Event(
                     EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
@@ -1111,6 +1425,21 @@ class EvseChargePointZaptecImplTest {
                     .getAsJsonObject();
 
             assertEquals(16, lastWrite.get("availableCurrent").getAsInt());
+
+            // The acceleration window must still enforce its write interval.
+            final int writesAfterConfirmation = zaptec.writes.size();
+
+            sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
+                    .from(sut.getChargePointAbilities())
+                    .setApplySetPointInAmpere(10)
+                    .build());
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            assertEquals(writesAfterConfirmation, zaptec.writes.size());
+
 
         } finally {
             test.deactivate();
@@ -2193,6 +2522,250 @@ class EvseChargePointZaptecImplTest {
 
             assertEquals(0, stopWrite.get("availableCurrent").getAsInt());
             assertTrue(!sut.getChargePointAbilities().isReadyForCharging());
+
+        } finally {
+            test.deactivate();
+        }
+    }
+
+    @Test
+    void testRestartAfterConfirmedZero() throws Exception {
+        final var clock = createDummyClock();
+
+        final var http = DummyBridgeHttpBundle.of(
+                DummyBridgeHttpFactory.dummyBridgeHttpExecutor(
+                        clock, false));
+
+        final var zaptec = new SimulatedZaptec();
+        zaptec.register(http);
+
+        final var sut = new EvseChargePointZaptecImpl();
+
+        final var test = new ComponentTest(sut)
+                .addReference("componentManager",
+                        new DummyComponentManager(clock))
+                .addReference("httpBridgeFactory", http.factory())
+                .activate(MyConfig.create()
+                        .setId("evseChargePoint0")
+                        .setUsername("test-user")
+                        .setPassword("test-password")
+                        .setChargerId("test-charger")
+                        .setInstallationId("test-installation")
+                        .setReadOnly(false)
+                        .setStartWithExternalControl(false)
+                        .setPhaseSwitchEnabled(true)
+                        .setMaxCurrent(16)
+                        .build());
+
+        try {
+            clock.leap(301, ChronoUnit.SECONDS);
+
+            sut.handleEvent(new Event(
+                    EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                    java.util.Map.of()));
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            test.next(new TestCase());
+
+
+            final java.util.function.IntConsumer applyCurrent = amps -> {
+                sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
+                        .from(sut.getChargePointAbilities())
+                        .setApplySetPointInAmpere(amps)
+                        .build());
+
+                for (int i = 0; i < 10; i++) {
+                    http.runTasksImmediately();
+                }
+            };
+
+            final java.util.function.IntConsumer advance = seconds -> {
+                clock.leap(seconds, ChronoUnit.SECONDS);
+
+                sut.handleEvent(new Event(
+                        EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                        java.util.Map.of()));
+
+                for (int i = 0; i < 10; i++) {
+                    http.runTasksImmediately();
+                }
+            };
+
+
+            applyCurrent.accept(0);
+            assertEquals(1, zaptec.writes.size());
+
+            advance.accept(9);
+            test.next(new TestCase());
+
+            applyCurrent.accept(16);
+            assertEquals(1, zaptec.writes.size());
+
+            advance.accept(1);
+            test.next(new TestCase());
+
+            applyCurrent.accept(16);
+            assertEquals(2, zaptec.writes.size());
+
+            final var restart = com.google.gson.JsonParser
+                    .parseString(zaptec.writes.getLast())
+                    .getAsJsonObject();
+
+            assertEquals(16, restart.get("availableCurrent").getAsInt());
+
+            applyCurrent.accept(10);
+            assertEquals(2, zaptec.writes.size());
+
+        } finally {
+            test.deactivate();
+        }
+    }
+
+    @Test
+    void testCurrentRetryBackoffAndRestart() throws Exception {
+        final var clock = createDummyClock();
+
+        final var http = DummyBridgeHttpBundle.of(
+                DummyBridgeHttpFactory.dummyBridgeHttpExecutor(
+                        clock, false));
+
+        final var zaptec = new SimulatedZaptec();
+        zaptec.register(http);
+
+        final var sut = new EvseChargePointZaptecImpl();
+
+        final var test = new ComponentTest(sut)
+                .addReference("componentManager",
+                        new DummyComponentManager(clock))
+                .addReference("httpBridgeFactory", http.factory())
+                .activate(MyConfig.create()
+                        .setId("evseChargePoint0")
+                        .setUsername("test-user")
+                        .setPassword("test-password")
+                        .setChargerId("test-charger")
+                        .setInstallationId("test-installation")
+                        .setReadOnly(false)
+                        .setStartWithExternalControl(false)
+                        .setPhaseSwitchEnabled(true)
+                        .setMaxCurrent(16)
+                        .build());
+
+        try {
+            clock.leap(301, ChronoUnit.SECONDS);
+
+            sut.handleEvent(new Event(
+                    EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                    java.util.Map.of()));
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            test.next(new TestCase());
+
+
+            final java.util.function.IntConsumer applyCurrent = amps -> {
+                sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
+                        .from(sut.getChargePointAbilities())
+                        .setApplySetPointInAmpere(amps)
+                        .build());
+
+                for (int i = 0; i < 10; i++) {
+                    http.runTasksImmediately();
+                }
+            };
+
+            final java.util.function.IntConsumer advance = seconds -> {
+                clock.leap(seconds, ChronoUnit.SECONDS);
+
+                sut.handleEvent(new Event(
+                        EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                        java.util.Map.of()));
+
+                for (int i = 0; i < 10; i++) {
+                    http.runTasksImmediately();
+                }
+            };
+
+            // Five consecutive failures exercise the capped backoff.
+            zaptec.failNextWrites = 5;
+
+            applyCurrent.accept(16);
+            assertEquals(1, zaptec.writes.size());
+
+            for (int delay : new int[] {10, 20, 40, 60, 60}) {
+                final int before = zaptec.writes.size();
+
+                advance.accept(delay - 1);
+                test.next(new TestCase());
+
+                applyCurrent.accept(16);
+                assertEquals(before, zaptec.writes.size());
+
+                advance.accept(1);
+                test.next(new TestCase());
+
+                // Use the current demand, not the failed command.
+                applyCurrent.accept(12);
+                assertEquals(before + 1, zaptec.writes.size());
+            }
+
+            assertEquals(0, zaptec.failNextWrites);
+            assertEquals(6, zaptec.writes.size());
+
+            // Successful retry restores normal throttling.
+            applyCurrent.accept(16);
+            assertEquals(6, zaptec.writes.size());
+
+            advance.accept(119);
+            test.next(new TestCase());
+
+            applyCurrent.accept(16);
+            assertEquals(6, zaptec.writes.size());
+
+            // A new failure starts again with a 10-second backoff.
+            advance.accept(1);
+            test.next(new TestCase());
+
+            zaptec.failNextWrites = 1;
+            applyCurrent.accept(16);
+            assertEquals(7, zaptec.writes.size());
+
+            // Stop must not be blocked by positive retry backoff.
+            applyCurrent.accept(0);
+            assertEquals(8, zaptec.writes.size());
+
+            final var stop = com.google.gson.JsonParser
+                    .parseString(zaptec.writes.getLast())
+                    .getAsJsonObject();
+
+            assertEquals(0, stop.get("availableCurrent").getAsInt());
+
+            // The simulator reports zero installation current.
+            advance.accept(9);
+            test.next(new TestCase());
+
+            applyCurrent.accept(16);
+            assertEquals(8, zaptec.writes.size());
+
+            advance.accept(1);
+            test.next(new TestCase());
+
+            applyCurrent.accept(16);
+            assertEquals(9, zaptec.writes.size());
+
+            final var restart = com.google.gson.JsonParser
+                    .parseString(zaptec.writes.getLast())
+                    .getAsJsonObject();
+
+            assertEquals(16, restart.get("availableCurrent").getAsInt());
+
+            // Subsequent updates are throttled normally again.
+            applyCurrent.accept(10);
+            assertEquals(9, zaptec.writes.size());
 
         } finally {
             test.deactivate();

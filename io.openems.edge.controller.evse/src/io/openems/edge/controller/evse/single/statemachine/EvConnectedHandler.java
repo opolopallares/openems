@@ -34,7 +34,39 @@ public class EvConnectedHandler extends StateHandler<EvseSingleState, Context> {
 			return EvseSingleState.UNDEFINED;
 		}
 
-		context.applyMinSetPointActions();
+		if (context.actions.abilities().requiresAllocatedPowerForStart()) {
+
+			if (context.reachedSessionLimit) {
+				context.applyAdjustedActions(a -> a.setApplyZeroSetPoint()
+						.setPhaseSwitch(null)
+						.setPhaseSwitchPowerBudgetInWatt(0));
+				return EvseSingleState.FINISHED_ENERGY_SESSION_LIMIT;
+			}
+
+			if (context.mode == Mode.ZERO) {
+				context.applyAdjustedActions(a -> a.setApplyZeroSetPoint()
+						.setPhaseSwitch(null)
+						.setPhaseSwitchPowerBudgetInWatt(0));
+				return EvseSingleState.CHARGE_DISABLED;
+			}
+
+			if (context.actions.phaseSwitch() != null) {
+				return switch (context.actions.phaseSwitch().direction()) {
+				case TO_SINGLE_PHASE -> EvseSingleState.PHASE_SWITCH_TO_SINGLE_PHASE;
+				case TO_THREE_PHASE -> EvseSingleState.PHASE_SWITCH_TO_THREE_PHASE;
+				};
+			}
+
+			if (context.actions.applySetPoint() == null
+					|| context.actions.applySetPoint().value() <= 0) {
+				context.applyAdjustedActions(a -> a.setApplyZeroSetPoint());
+				return EvseSingleState.CHARGE_PAUSED;
+			}
+
+			context.applyActions();
+		} else {
+			context.applyMinSetPointActions();
+		}
 
 		final var minimumWaitDate = this.initialChargeStartTime.plus(INITIAL_CHARGE_DELAY.getDuration());
 		if (context.clock.instant().isAfter(minimumWaitDate)) {

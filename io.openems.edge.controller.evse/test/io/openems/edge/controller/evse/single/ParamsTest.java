@@ -27,4 +27,37 @@ class ParamsTest {
 		assertEquals(Mode.FORCE, deserialized.mode());
 		assertEquals(1234, deserialized.chargeSession().getChargedWh());
 	}
+
+	@Test
+	void testAllocatedPowerCapabilityRoundTrip() {
+		final var clock = TestUtils.createDummyClock();
+
+		for (boolean required : new boolean[] {true, false}) {
+			final var params = createSingleCtrl(clock)
+					.setChargePointAbilities(cp -> cp
+							.setRequiresAllocatedPowerForStart(required))
+					.build()
+					.getParams();
+
+			final var serializer = Params.serializer(clock);
+			final var json = serializer.serialize(params);
+			final var restored = serializer.deserialize(json);
+
+			assertEquals(required, restored.combinedAbilities()
+					.chargePointAbilities()
+					.requiresAllocatedPowerForStart());
+		}
+	}
+
+	@Test
+	void testAllocatedPowerCapabilityDefault() {
+		final var clock = TestUtils.createDummyClock();
+		final var params = createSingleCtrl(clock)
+				.build()
+				.getParams();
+
+		assertEquals(false, params.combinedAbilities()
+				.chargePointAbilities()
+				.requiresAllocatedPowerForStart());
+	}
 }

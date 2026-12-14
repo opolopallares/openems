@@ -54,6 +54,12 @@ public record EvsePowerDistributionApplyHandler(PowerDistributionResult powerDis
 	 * @param canStartCharging Predicate that calculates if it's okay to start
 	 *                         charging now
 	 */
+	static boolean isTransitionPowerStartState(EvseSingleState state) {
+		return state == EvseSingleState.CHARGE_PAUSED
+				|| state == EvseSingleState.EV_CONNECTED
+                || state == EvseSingleState.CHARGE_DISABLED;
+	}
+
 	public ApplyPhaseSwitch.PhaseSwitchDirection determineTransitionPowerSwitch(
 			Predicate<Params> canStartPreferredPhase) {
 		final var params = this.params();
@@ -85,7 +91,7 @@ public record EvsePowerDistributionApplyHandler(PowerDistributionResult powerDis
 			return ability.direction() == TO_THREE_PHASE ? TO_THREE_PHASE : null;
 		}
 
-		if (params.state() == EvseSingleState.CHARGE_PAUSED) {
+		if (isTransitionPowerStartState(params.state())) {
 			return this.canStartWithPreferredPhase(canStartPreferredPhase)
 					? ability.direction() : null;
 		}
@@ -117,10 +123,12 @@ public record EvsePowerDistributionApplyHandler(PowerDistributionResult powerDis
 
 		if (mode == io.openems.edge.controller.evse.single.Mode.ZERO
 				|| this.params().phaseSwitching() != PhaseSwitching.AUTOMATIC
-				|| this.params().state() != EvseSingleState.CHARGE_PAUSED
 				|| ability == null
 				|| !(ability.ability() instanceof ApplyPhaseSwitch.PhaseSwitchAbility.ManualWithoutZeroSetPoint direct)
-				|| direct.requiresActiveCharging()) {
+				|| direct.requiresActiveCharging()
+				|| !(this.params().state() == EvseSingleState.CHARGE_PAUSED
+						|| (direct.requiresTransitionPower()
+								&& isTransitionPowerStartState(this.params().state())))) {
 			return false;
 		}
 
@@ -154,7 +162,7 @@ public record EvsePowerDistributionApplyHandler(PowerDistributionResult powerDis
                 && transition.requiresTransitionPower()) {
 
             if (this.params().phaseSwitching() == PhaseSwitching.AUTOMATIC
-                    && this.params().state() == EvseSingleState.CHARGE_PAUSED
+                    && isTransitionPowerStartState(this.params().state())
                     && mode != io.openems.edge.controller.evse.single.Mode.ZERO) {
 
                 final var target = mode.isSurplusOrMinimum()
@@ -223,7 +231,19 @@ public record EvsePowerDistributionApplyHandler(PowerDistributionResult powerDis
 	/**
 	 * Applies actions to actionsBuilder.
 	 */
+	 private void logTransitionDiagnostic() {
+		 this.logTrace("Transition diagnostic: "
+				+ "state=" + this.params().state()
+				+ ", mode=" + this.params().mode()
+				+ ", setPoint=" + this.powerDistributionResult.setPointInWatt()
+				+ ", idealSetPoint=" + this.powerDistributionResult.idealSetPointInWatt()
+				+ ", budget=" + this.powerDistributionResult.phaseSwitchPowerBudgetInWatt()
+				+ ", reserved=" + this.powerDistributionResult.phaseSwitchReservedPowerInWatt()
+				+ ", phaseAbility=" + this.params().combinedAbilities().phaseSwitch());
+	 }
 	public void applyActions() {
+		this.logTransitionDiagnostic();
+
 		this.applyPhaseSwitch();
 		this.actionsBuilder.setCorrectApplySetPointByWatt(this.powerDistributionResult.setPointInWatt());
 		this.actionsBuilder.setIdealSetPointInWatt(this.powerDistributionResult.idealSetPointInWatt());

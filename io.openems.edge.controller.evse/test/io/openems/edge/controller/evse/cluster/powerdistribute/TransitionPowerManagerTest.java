@@ -296,6 +296,8 @@ public class TransitionPowerManagerTest {
 		final var clock = createDummyClock();
 
 		for (var state : List.of(
+				EvseSingleState.EV_CONNECTED,
+				EvseSingleState.CHARGE_DISABLED,
 				EvseSingleState.CHARGE_PAUSED,
 				EvseSingleState.CHARGING)) {
 
@@ -338,7 +340,7 @@ public class TransitionPowerManagerTest {
 					final boolean blocked = requiresBudget
 							&& (policy == PhaseSwitching.FORCE_THREE_PHASE
 									|| (policy == PhaseSwitching.AUTOMATIC
-											&& state == EvseSingleState.CHARGE_PAUSED));
+											&& state != EvseSingleState.CHARGING));
 
 					final var result = manager.runPowerDistribution().getFirst();
 
@@ -437,4 +439,215 @@ public class TransitionPowerManagerTest {
 		}
 	}
 
+
+	@Test
+	public void testFullyChargedPowerAllocation() {
+		final var clock = createDummyClock();
+
+		for (boolean allocatedStart : new boolean[] {true, false}) {
+			for (var mode : Mode.values()) {
+				for (int surplus : new int[] {0, 1379, 1380, 6000}) {
+					final var history = new io.openems.edge.controller.evse.single.Types.History();
+					final var now = clock.instant();
+
+					for (int i = 0; i <= 300; i++) {
+						history.addEntry(now.minusSeconds(300 - i),
+								0, 1380, 1380, true);
+					}
+
+					assertEquals(true, history.getAppearsToBeFullyCharged());
+
+					final var ctrl = TestUtils.createSingleCtrl(clock)
+							.setMode(mode)
+							.setActivePower(0)
+							.setHistory(history)
+							.setState(EvseSingleState.FINISHED_EV_STOP)
+							.setPhaseSwitching(PhaseSwitching.DISABLE)
+							.setChargePointAbilities(cp -> cp
+									.setIsEvConnected(true)
+									.setRequiresAllocatedPowerForStart(allocatedStart)
+									.setApplySetPoint(new ApplySetPoint.Ability.Ampere(
+											SINGLE_PHASE, 6, 16)))
+							.build();
+
+					final var manager = new EvsePowerDistributionManager(
+							List.of(RunParams.map(ctrl.getParams())),
+							DistributionStrategy.EQUAL_POWER,
+							null,
+							LogVerbosity.NONE,
+							new EvsePowerDistributionManager
+									.StaticExcessPowerSupplier(surplus),
+							clock);
+
+					final int expected = !allocatedStart ? 0 : switch (mode) {
+					case ZERO -> 0;
+					case FORCE, MINIMUM -> 1380;
+					case SURPLUS -> surplus >= 1380 ? 1380 : 0;
+					};
+
+					final var result = manager.runPowerDistribution().getFirst();
+
+					assertEquals(expected, result.setPointInWatt());
+					assertEquals(0, result.phaseSwitchPowerBudgetInWatt());
+				}
+			}
+		}
+	}
+
+	@Test
+	public void testFullyChargedEvLeavesRemainingSurplusForOtherEvse() {
+		final var clock = createDummyClock();
+		final var history = new io.openems.edge.controller.evse.single.Types.History();
+		final var now = clock.instant();
+
+		for (int i = 0; i <= 300; i++) {
+			history.addEntry(now.minusSeconds(300 - i),
+					0, 1380, 1380, true);
+		}
+
+		final var finished = TestUtils.createSingleCtrl(clock)
+				.setCtrlSingleId("finished")
+				.setChargePointId("finishedCp")
+				.setMode(Mode.SURPLUS)
+				.setActivePower(0)
+				.setHistory(history)
+				.setState(EvseSingleState.FINISHED_EV_STOP)
+				.setChargePointAbilities(cp -> cp
+						.setIsEvConnected(true)
+						.setRequiresAllocatedPowerForStart(true)
+						.setApplySetPoint(new ApplySetPoint.Ability.Ampere(
+								SINGLE_PHASE, 6, 16)))
+				.build();
+
+		final var other = TestUtils.createSingleCtrl(clock)
+				.setCtrlSingleId("other")
+				.setChargePointId("otherCp")
+				.setMode(Mode.SURPLUS)
+				.setActivePower(0)
+				.setChargePointAbilities(cp -> cp
+						.setIsEvConnected(true)
+						.setApplySetPoint(new ApplySetPoint.Ability.Ampere(
+								SINGLE_PHASE, 6, 16)))
+				.build();
+
+		for (var strategy : DistributionStrategy.values()) {
+			final var manager = new EvsePowerDistributionManager(
+					RunParams.map(List.of(finished.getParams(), other.getParams())),
+					strategy,
+					null,
+					LogVerbosity.NONE,
+					new EvsePowerDistributionManager
+							.StaticExcessPowerSupplier(5060),
+					clock);
+
+			final var results = manager.runPowerDistribution();
+
+			assertEquals(1380, results.get(0).setPointInWatt());
+			assertEquals(3680, results.get(1).setPointInWatt());
+		}
+	}
+
+	@Test
+	public void testPhaseReservationRespectsSurplusStartDelay() {
+		final var clock = createDummyClock();
+
+		for (var state : List.of(
+				EvseSingleState.EV_CONNECTED,
+				EvseSingleState.CHARGE_DISABLED,
+				EvseSingleState.CHARGE_PAUSED)) {
+
+			for (var policy : List.of(
+					PhaseSwitching.AUTOMATIC,
+					PhaseSwitching.FORCE_SINGLE_PHASE,
+					PhaseSwitching.FORCE_THREE_PHASE)) {
+
+				for (var mode : Mode.values()) {
+					for (int seconds : new int[] {0, 10, 25}) {
+						final var history =
+								new io.openems.edge.controller.evse.single.Types.History();
+
+						final boolean toThree =
+								policy == PhaseSwitching.FORCE_THREE_PHASE
+								|| (policy == PhaseSwitching.AUTOMATIC
+										&& mode == Mode.FORCE);
+
+						final var source = toThree ? SINGLE_PHASE : THREE_PHASE;
+						final var target = toThree ? THREE_PHASE : SINGLE_PHASE;
+						final int targetMin = toThree ? 4140 : 1380;
+
+						for (int i = 0; i < seconds; i++) {
+							history.addEntry(
+									clock.instant().minusSeconds(seconds - i),
+									0, 0, 6000, true);
+						}
+
+						final var ctrl = TestUtils.createSingleCtrl(clock)
+								.setMode(mode)
+								.setActivePower(0)
+								.setHistory(history)
+								.setState(state)
+								.setPhaseSwitching(policy)
+								.setChargePointAbilities(cp -> cp
+										.setIsEvConnected(true)
+										.setRequiresAllocatedPowerForStart(true)
+										.setApplySetPoint(new ApplySetPoint.Ability.Ampere(
+												source, 6, 16))
+										.setPhaseSwitch(new ApplyPhaseSwitch(
+												toThree
+														? PhaseSwitchDirection.TO_THREE_PHASE
+														: PhaseSwitchDirection.TO_SINGLE_PHASE,
+												new ApplyPhaseSwitch.PhaseSwitchAbility
+														.ManualWithoutZeroSetPoint(false, true),
+												new ApplySetPoint.Ability.Watt(
+														target, targetMin,
+														toThree ? 11040 : 3680))))
+								.setElectricVehicleAbilities(ev -> ev
+										.setCanInterrupt(true))
+								.build();
+
+						final var manager = new EvsePowerDistributionManager(
+								List.of(RunParams.map(ctrl.getParams())),
+								DistributionStrategy.EQUAL_POWER,
+								null,
+								LogVerbosity.NONE,
+								new EvsePowerDistributionManager
+										.StaticExcessPowerSupplier(6000),
+								clock);
+
+						final boolean allowed = switch (mode) {
+						case ZERO -> false;
+						case MINIMUM, FORCE -> true;
+						case SURPLUS -> seconds >= 20;
+						};
+
+						final var result = manager.runPowerDistribution().getFirst();
+
+						final String scenario = state + "/" + policy
+								+ "/" + mode + "/" + seconds + "s";
+
+						assertEquals(scenario, 0, result.setPointInWatt());
+						assertEquals(scenario, allowed ? targetMin : 0,
+								result.phaseSwitchReservedPowerInWatt());
+						assertEquals(scenario, allowed ? 4140 : 0,
+								result.phaseSwitchPowerBudgetInWatt());
+
+						final var actions = manager.run(List.of(ctrl))
+								.getFirst().actions();
+
+						assertEquals(scenario, allowed ? 4140 : 0,
+								actions.phaseSwitchPowerBudgetInWatt());
+
+						if (allowed) {
+							assertEquals(scenario,
+									toThree ? PhaseSwitchDirection.TO_THREE_PHASE
+											: PhaseSwitchDirection.TO_SINGLE_PHASE,
+									actions.phaseSwitch().direction());
+						} else {
+							assertNull(scenario, actions.phaseSwitch());
+						}
+					}
+				}
+			}
+		}
+	}
 }

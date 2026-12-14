@@ -34,6 +34,281 @@ class ControllerEvseHandoverImplTest {
     Path stateDirectory;
 
     @Test
+    void testConfigurationLifecycleRecovery() throws Exception {
+        var clock = createDummyClock();
+        var time = new AtomicLong(1000);
+
+        var sut = new ControllerEvseHandoverImpl();
+        sut.setMonotonicMillis(time::get);
+
+        var zaptec = mock(EvseChargePointZaptec.class, RETURNS_DEEP_STUBS);
+        var tibber = mock(TibberSmartCharging.class, RETURNS_DEEP_STUBS);
+        var ess = mock(ManagedSymmetricEss.class, RETURNS_DEEP_STUBS);
+        var manager = mock(ComponentManager.class);
+
+        when(manager.getClock()).thenReturn(clock);
+
+        when(zaptec.isEnabled()).thenReturn(true);
+        when(zaptec.isRestCommunicationHealthy()).thenReturn(true);
+        when(zaptec.isControlQuiescent()).thenReturn(true);
+        when(zaptec.getActivePower().get()).thenReturn(0);
+
+        when(tibber.isEnabled()).thenReturn(true);
+        when(tibber.getOwnershipIdentity()).thenReturn("7da496c2ec93a39aeb3b063489dad141c2d32d40d87e0acd8174e2f32cfdb020");
+        updateTibberSnapshot(tibber, "off", false);
+
+        when(ess.isEnabled()).thenReturn(true);
+        when(ess.getActivePower().get()).thenReturn(0);
+
+        var cpAbilities = ChargePointAbilities.create()
+                .setApplySetPoint(new ApplySetPoint.Ability.MilliAmpere(
+                        THREE_PHASE, 6000, 16000))
+                .setIsReadyForCharging(true)
+                .setIsEvConnected(true)
+                .build();
+
+        var evAbilities = ElectricVehicleAbilities.create()
+                .setCapacity(64000)
+                .setSinglePhaseLimitInMilliAmpere(6000, 32000)
+                .setThreePhaseLimitInMilliAmpere(6000, 16000)
+                .build();
+
+        var combined = CombinedAbilities.createFrom(
+                cpAbilities, evAbilities).build();
+
+        var evse = new DummyControllerEvseSingle("ctrlEvseSingle0")
+                .withParams(new Params(
+                        "ctrlEvseSingle0",
+                        "evseChargePointZaptec0",
+                        Mode.SURPLUS,
+                        0,
+                        ChargeSession.create(clock),
+                        null,
+                        new History(),
+                        EvseSingleState.CHARGING,
+                        PhaseSwitching.DISABLE,
+                        combined,
+                        null));
+
+        when(manager.getComponent("evseChargePointZaptec0"))
+                .thenReturn(zaptec);
+        when(manager.getComponent("tibberSmartCharging0"))
+                .thenReturn(tibber);
+        when(manager.getComponent("ctrlEvseSingle0"))
+                .thenReturn(evse);
+        when(manager.getComponent("batteryInverter0"))
+                .thenReturn(ess);
+
+        var config = MyConfig.create()
+                .setEnabled(true)
+                .setMode(OwnershipMode.HYBRID)
+                .setStateDirectory(stateDirectory.toString())
+                .build();
+
+        var test = new ComponentTest(sut)
+                .addReference("componentManager", manager)
+                .addReference("sum", new DummySum().withGridActivePower(-5000))
+                .activate(config);
+
+        try {
+            sut.run();
+            time.addAndGet(300_000);
+            sut.run();
+
+            assertEquals("OPENEMS",
+                    sut.channel(ControllerEvseHandover.ChannelId.HANDOVER_STATE)
+                            .getNextValue().get());
+
+            clearInvocations(zaptec, tibber, ess);
+
+            test.modified(MyConfig.create()
+                    .setEnabled(false)
+                    .setMode(OwnershipMode.OPENEMS)
+                    .setStateDirectory(stateDirectory.toString())
+                    .build());
+
+            verify(zaptec, atLeastOnce()).setControlSuspended(true);
+            verify(zaptec, atLeastOnce()).setExternalControlActive(true);
+
+            sut.run();
+
+            verify(zaptec, never()).setControlSuspended(false);
+
+            time.addAndGet(600_000);
+
+            test.modified(MyConfig.create()
+                    .setEnabled(true)
+                    .setMode(OwnershipMode.OPENEMS)
+                    .setStateDirectory(stateDirectory.toString())
+                    .build());
+
+            sut.run();
+
+            assertEquals("RECOVERING",
+                    sut.channel(ControllerEvseHandover.ChannelId.REST_FAILOVER_STATE)
+                            .getNextValue().get());
+
+            time.addAndGet(299_000);
+            sut.run();
+
+            verify(zaptec, never()).setControlSuspended(false);
+
+            time.addAndGet(1000);
+            sut.run();
+
+            assertEquals("HEALTHY",
+                    sut.channel(ControllerEvseHandover.ChannelId.REST_FAILOVER_STATE)
+                            .getNextValue().get());
+
+            // REST recovery alone must not release local control.
+            verify(zaptec, never()).setControlSuspended(false);
+
+            updateTibberSnapshot(tibber, "off", false);
+            sut.run();
+
+            assertEquals("OPENEMS",
+                    sut.channel(ControllerEvseHandover.ChannelId.HANDOVER_STATE)
+                            .getNextValue().get());
+
+            verify(zaptec, atLeastOnce()).setControlSuspended(false);
+            verify(tibber, never()).disableForHandover();
+            verify(tibber, never()).setSmartChargingEnabled(true);
+
+        } finally {
+            test.deactivate();
+        }
+    }
+
+    @Test
+    void testConfigurationDependencyMismatch() throws Exception {
+        var clock = createDummyClock();
+        var time = new AtomicLong(1000);
+
+        var sut = new ControllerEvseHandoverImpl();
+        sut.setMonotonicMillis(time::get);
+
+        var zaptec = mock(EvseChargePointZaptec.class, RETURNS_DEEP_STUBS);
+        var tibber = mock(TibberSmartCharging.class, RETURNS_DEEP_STUBS);
+        var ess = mock(ManagedSymmetricEss.class, RETURNS_DEEP_STUBS);
+        var manager = mock(ComponentManager.class);
+
+        when(manager.getClock()).thenReturn(clock);
+
+        when(zaptec.isEnabled()).thenReturn(true);
+        when(zaptec.isRestCommunicationHealthy()).thenReturn(true);
+        when(zaptec.isControlQuiescent()).thenReturn(true);
+        when(zaptec.getActivePower().get()).thenReturn(0);
+
+        when(tibber.isEnabled()).thenReturn(true);
+        when(tibber.getOwnershipIdentity()).thenReturn("7da496c2ec93a39aeb3b063489dad141c2d32d40d87e0acd8174e2f32cfdb020");
+        updateTibberSnapshot(tibber, "off", false);
+
+        when(ess.isEnabled()).thenReturn(true);
+        when(ess.getActivePower().get()).thenReturn(0);
+
+        var cpAbilities = ChargePointAbilities.create()
+                .setApplySetPoint(new ApplySetPoint.Ability.MilliAmpere(
+                        THREE_PHASE, 6000, 16000))
+                .setIsReadyForCharging(true)
+                .setIsEvConnected(true)
+                .build();
+
+        var evAbilities = ElectricVehicleAbilities.create()
+                .setCapacity(64000)
+                .setSinglePhaseLimitInMilliAmpere(6000, 32000)
+                .setThreePhaseLimitInMilliAmpere(6000, 16000)
+                .build();
+
+        var combined = CombinedAbilities.createFrom(
+                cpAbilities, evAbilities).build();
+
+        var evse = new DummyControllerEvseSingle("ctrlEvseSingle0")
+                .withParams(new Params(
+                        "ctrlEvseSingle0",
+                        "evseChargePointZaptec0",
+                        Mode.SURPLUS,
+                        0,
+                        ChargeSession.create(clock),
+                        null,
+                        new History(),
+                        EvseSingleState.CHARGING,
+                        PhaseSwitching.DISABLE,
+                        combined,
+                        null));
+
+        when(manager.getComponent("evseChargePointZaptec0"))
+                .thenReturn(zaptec);
+        when(manager.getComponent("tibberSmartCharging0"))
+                .thenReturn(tibber);
+        when(manager.getComponent("ctrlEvseSingle0"))
+                .thenReturn(evse);
+        when(manager.getComponent("batteryInverter0"))
+                .thenReturn(ess);
+
+        var config = MyConfig.create()
+                .setEnabled(true)
+                .setMode(OwnershipMode.HYBRID)
+                .setStateDirectory(stateDirectory.toString())
+                .build();
+
+        var test = new ComponentTest(sut)
+                .addReference("componentManager", manager)
+                .addReference("sum", new DummySum().withGridActivePower(-5000))
+                .activate(config);
+
+        try {
+            sut.run();
+            time.addAndGet(300_000);
+            sut.run();
+
+            assertEquals("OPENEMS",
+                    sut.channel(ControllerEvseHandover.ChannelId.HANDOVER_STATE)
+                            .getNextValue().get());
+
+            clearInvocations(zaptec, tibber, ess);
+
+            test.modified(MyConfig.create()
+                    .setEnabled(true)
+                    .setMode(OwnershipMode.OPENEMS)
+                    .setZaptec_id("evseChargePointZaptec1")
+                    .setStateDirectory(stateDirectory.toString())
+                    .build());
+
+            sut.run();
+
+            assertEquals("FAULT",
+                    sut.channel(ControllerEvseHandover.ChannelId.HANDOVER_STATE)
+                            .getNextValue().get());
+
+            assertEquals("NONE",
+                    sut.channel(ControllerEvseHandover.ChannelId.ACTIVE_OWNER)
+                            .getNextValue().get());
+
+            assertEquals(true,
+                    sut.channel(ControllerEvseHandover.ChannelId.ESS_DISCHARGE_BLOCKED)
+                            .getNextValue().get());
+
+            verify(zaptec, atLeastOnce()).setControlSuspended(true);
+            verify(zaptec, never()).setControlSuspended(false);
+            verify(zaptec, never()).setExternalControlActive(false);
+
+            verify(ess).addPowerConstraintAndValidate(
+                    "EVSE Handover: max discharge",
+                    SingleOrAllPhase.ALL,
+                    Pwr.ACTIVE,
+                    Relationship.LESS_OR_EQUALS,
+                    0);
+
+            verify(manager, never()).getComponent("evseChargePointZaptec1");
+            verify(tibber, never()).disableForHandover();
+            verify(tibber, never()).setSmartChargingEnabled(true);
+
+        } finally {
+            test.deactivate();
+        }
+    }
+
+    @Test
     void testStartupAndLocalOwnership() throws Exception {
         var clock = createDummyClock();
         var time = new AtomicLong(1000);
@@ -131,6 +406,30 @@ class ControllerEvseHandoverImplTest {
                             .getNextValue().get());
 
 
+            // Mode change must preserve healthy REST communication.
+            clearInvocations(zaptec, tibber, ess);
+
+            test.modified(MyConfig.create()
+                    .setEnabled(true)
+                    .setMode(OwnershipMode.OPENEMS)
+                    .setStateDirectory(stateDirectory.toString())
+                    .build());
+
+            sut.run();
+
+            assertEquals("HEALTHY",
+                    sut.channel(ControllerEvseHandover.ChannelId.REST_FAILOVER_STATE)
+                            .getNextValue().get());
+
+            assertEquals("OPENEMS",
+                    sut.channel(ControllerEvseHandover.ChannelId.HANDOVER_STATE)
+                            .getNextValue().get());
+
+            verify(zaptec, atLeastOnce()).setControlSuspended(false);
+            verify(zaptec, never()).setExternalControlActive(true);
+            verify(tibber, never()).disableForHandover();
+            verify(tibber, never()).setSmartChargingEnabled(true);
+
             // Short REST outage while OpenEMS owns the charger.
             clearInvocations(zaptec, tibber, ess);
 
@@ -187,7 +486,26 @@ class ControllerEvseHandoverImplTest {
                     sut.channel(ControllerEvseHandover.ChannelId.REST_FAILOVER_STATE)
                             .getNextValue().get());
 
-            time.addAndGet(299_000);
+            // Change mode halfway through REST recovery.
+            time.addAndGet(150_000);
+
+            test.modified(MyConfig.create()
+                    .setEnabled(true)
+                    .setMode(OwnershipMode.HYBRID)
+                    .setStateDirectory(stateDirectory.toString())
+                    .build());
+
+            clearInvocations(ess);
+            sut.run();
+
+            assertEquals("RECOVERING",
+                    sut.channel(ControllerEvseHandover.ChannelId.REST_FAILOVER_STATE)
+                            .getNextValue().get());
+
+            verify(zaptec, never()).setControlSuspended(false);
+
+            // The original recovery deadline must remain unchanged.
+            time.addAndGet(149_000);
             clearInvocations(ess);
             sut.run();
 
@@ -630,6 +948,197 @@ class ControllerEvseHandoverImplTest {
 
 
     @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+        "OPENEMS, false",
+        "HYBRID, false",
+        "OPENEMS, true",
+        "HYBRID, true"
+    })
+    void testSuspendedTibberTakeover(
+            OwnershipMode mode,
+            boolean suspendDuringTakeover) throws Exception {
+        var clock = createDummyClock();
+        var time = new AtomicLong(1000);
+
+        var sut = new ControllerEvseHandoverImpl();
+        sut.setMonotonicMillis(time::get);
+
+        var zaptec = mock(EvseChargePointZaptec.class, RETURNS_DEEP_STUBS);
+        var tibber = mock(TibberSmartCharging.class, RETURNS_DEEP_STUBS);
+        var ess = mock(ManagedSymmetricEss.class, RETURNS_DEEP_STUBS);
+        var manager = mock(ComponentManager.class);
+
+        when(manager.getClock()).thenReturn(clock);
+
+        when(zaptec.isEnabled()).thenReturn(true);
+        when(zaptec.isRestCommunicationHealthy()).thenReturn(true);
+        when(zaptec.isControlQuiescent()).thenReturn(true);
+        when(zaptec.getActivePower().get()).thenReturn(0);
+
+        when(tibber.isEnabled()).thenReturn(true);
+        when(tibber.getOwnershipIdentity()).thenReturn("7da496c2ec93a39aeb3b063489dad141c2d32d40d87e0acd8174e2f32cfdb020");
+        updateTibberSnapshot(tibber,
+                suspendDuringTakeover ? "on" : "suspended", false);
+
+        when(ess.isEnabled()).thenReturn(true);
+        when(ess.getActivePower().get()).thenReturn(0);
+
+        var cpAbilities = ChargePointAbilities.create()
+                .setApplySetPoint(new ApplySetPoint.Ability.MilliAmpere(
+                        THREE_PHASE, 6000, 16000))
+                .setIsReadyForCharging(true)
+                .setIsEvConnected(true)
+                .build();
+
+        var evAbilities = ElectricVehicleAbilities.create()
+                .setCapacity(64000)
+                .setSinglePhaseLimitInMilliAmpere(6000, 32000)
+                .setThreePhaseLimitInMilliAmpere(6000, 16000)
+                .build();
+
+        var combined = CombinedAbilities.createFrom(
+                cpAbilities, evAbilities).build();
+
+        var evse = new DummyControllerEvseSingle("ctrlEvseSingle0")
+                .withParams(new Params(
+                        "ctrlEvseSingle0",
+                        "evseChargePointZaptec0",
+                        Mode.SURPLUS,
+                        0,
+                        ChargeSession.create(clock),
+                        null,
+                        new History(),
+                        EvseSingleState.CHARGING,
+                        PhaseSwitching.DISABLE,
+                        combined,
+                        null));
+
+        when(manager.getComponent("evseChargePointZaptec0"))
+                .thenReturn(zaptec);
+        when(manager.getComponent("tibberSmartCharging0"))
+                .thenReturn(tibber);
+        when(manager.getComponent("ctrlEvseSingle0"))
+                .thenReturn(evse);
+        when(manager.getComponent("batteryInverter0"))
+                .thenReturn(ess);
+
+        var config = MyConfig.create()
+                .setEnabled(true)
+                .setMode(mode)
+                .setStateDirectory(stateDirectory.toString())
+                .build();
+
+        var test = new ComponentTest(sut)
+                .addReference("componentManager", manager)
+                .addReference("sum", new DummySum().withGridActivePower(-5000))
+                .activate(config);
+
+
+        var store = new TibberOwnershipStore(
+                stateDirectory.toString(),
+                config.id(),
+                tibber.getOwnershipIdentity());
+
+        var disable = new java.util.concurrent.CompletableFuture<
+                TibberSmartCharging.DisableResult>();
+
+        var restore = new java.util.concurrent.CompletableFuture<Void>();
+
+        when(tibber.disableForHandover()).thenReturn(disable);
+        when(tibber.setSmartChargingEnabled(true)).thenReturn(restore);
+
+        try {
+            sut.run();
+            time.addAndGet(300_000);
+            sut.run();
+
+            if (suspendDuringTakeover) {
+                verify(tibber).disableForHandover();
+
+                assertEquals(TibberOwnershipStore.State.DISABLING,
+                        store.load());
+
+                disable.complete(
+                        TibberSmartCharging.DisableResult.SUSPENDED);
+
+                time.addAndGet(1000);
+                sut.run();
+
+                assertEquals(TibberOwnershipStore.State.NONE,
+                        store.load());
+
+                // Old snapshot must not authorize local control.
+                time.addAndGet(2000);
+                sut.run();
+
+                verify(zaptec, never())
+                        .setControlSuspended(false);
+
+                updateTibberSnapshot(tibber, "suspended", false);
+
+                time.addAndGet(1000);
+                sut.run();
+            }
+
+            assertEquals("OPENEMS",
+                    sut.channel(ControllerEvseHandover.ChannelId.HANDOVER_STATE)
+                            .getNextValue().get());
+
+            assertEquals(TibberOwnershipStore.State.NONE,
+                    store.load());
+
+            verify(zaptec, atLeastOnce())
+                    .setControlSuspended(false);
+
+            verify(tibber, times(suspendDuringTakeover ? 1 : 0))
+                    .disableForHandover();
+
+            clearInvocations(zaptec, tibber, ess);
+
+            // Local ownership remains stable.
+            for (int i = 0; i < 10; i++) {
+                time.addAndGet(5000);
+                updateTibberSnapshot(tibber, "suspended", false);
+                sut.run();
+
+                assertEquals("OPENEMS",
+                        sut.channel(ControllerEvseHandover.ChannelId.HANDOVER_STATE)
+                                .getNextValue().get());
+            }
+
+            verify(tibber, never()).disableForHandover();
+            verify(tibber, never()).setSmartChargingEnabled(true);
+            verify(zaptec, never()).setExternalControlActive(true);
+
+            // Return control without changing Tibber suspension.
+            when(zaptec.prepareExternalControl()).thenReturn(true);
+
+            test.modified(MyConfig.create()
+                    .setEnabled(true)
+                    .setMode(OwnershipMode.TIBBER)
+                    .setStateDirectory(stateDirectory.toString())
+                    .build());
+
+            sut.run();
+            time.addAndGet(1000);
+            sut.run();
+
+            assertEquals("TIBBER",
+                    sut.channel(ControllerEvseHandover.ChannelId.HANDOVER_STATE)
+                            .getNextValue().get());
+
+            assertEquals(TibberOwnershipStore.State.NONE,
+                    store.load());
+
+            verify(tibber, never()).disableForHandover();
+            verify(tibber, never()).setSmartChargingEnabled(true);
+
+        } finally {
+            test.deactivate();
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"on", "suspended"})
     void testManualTibberActivationDuringRestOutage(String externalStatus) throws Exception {
         var clock = createDummyClock();
@@ -804,13 +1313,17 @@ class ControllerEvseHandoverImplTest {
                     sut.channel(ControllerEvseHandover.ChannelId.REST_FAILOVER_REQUIRED)
                             .getNextValue().get());
 
-            assertEquals("TIBBER",
+            assertEquals("on".equals(externalStatus) ? "TIBBER" : "OPENEMS",
                     sut.channel(ControllerEvseHandover.ChannelId.HANDOVER_STATE)
                             .getNextValue().get());
 
             assertEquals(TibberOwnershipStore.State.NONE, store.load());
 
-            verify(zaptec, atLeastOnce()).setExternalControlActive(true);
+            if ("on".equals(externalStatus)) {
+                verify(zaptec, atLeastOnce()).setExternalControlActive(true);
+            } else {
+                verify(zaptec, never()).setExternalControlActive(true);
+            }
             verify(zaptec, never()).setExternalControlActive(false);
             verify(zaptec, never()).setControlSuspended(false);
             verify(zaptec, never()).prepareExternalControl();
@@ -839,7 +1352,7 @@ class ControllerEvseHandoverImplTest {
                     sut.channel(ControllerEvseHandover.ChannelId.REST_FAILOVER_STATE)
                             .getNextValue().get());
 
-            assertEquals("TIBBER",
+            assertEquals("on".equals(externalStatus) ? "TIBBER" : "OPENEMS",
                     sut.channel(ControllerEvseHandover.ChannelId.HANDOVER_STATE)
                             .getNextValue().get());
 
@@ -966,6 +1479,36 @@ class ControllerEvseHandoverImplTest {
 
             verify(zaptec, never()).setExternalControlActive(false);
 
+
+            // Change ownership mode while disable is still pending.
+            clearInvocations(zaptec, tibber, ess);
+
+            for (var mode : new OwnershipMode[] {
+                    OwnershipMode.OPENEMS, OwnershipMode.HYBRID }) {
+
+                test.modified(MyConfig.create()
+                        .setEnabled(true)
+                        .setMode(mode)
+                        .setStateDirectory(stateDirectory.toString())
+                        .build());
+
+                sut.run();
+
+                assertEquals("HEALTHY",
+                        sut.channel(ControllerEvseHandover.ChannelId.REST_FAILOVER_STATE)
+                                .getNextValue().get());
+
+                assertEquals(
+                        TibberOwnershipStore.State.DISABLING,
+                        store.load());
+
+                assertEquals(false, disable.isDone());
+
+                verify(tibber, never()).disableForHandover();
+                verify(tibber, never()).setSmartChargingEnabled(true);
+                verify(zaptec, never()).setExternalControlActive(false);
+                verify(zaptec, never()).setControlSuspended(false);
+            }
 
             // REST fails while Tibber disable is still pending.
             clearInvocations(zaptec, tibber, ess);

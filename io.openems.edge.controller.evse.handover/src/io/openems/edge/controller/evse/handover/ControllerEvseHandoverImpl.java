@@ -33,6 +33,8 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
  @Reference private ComponentManager componentManager;
  @Reference private Sum sum;
  private Config config;
+ private boolean configurationMismatch;
+
  private EvseChargePointZaptec zaptec;
  private State state=State.START;
 
@@ -44,7 +46,7 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
  void setMonotonicMillis(LongSupplier source) {
   this.monotonicMillis = java.util.Objects.requireNonNull(source);
  }
- private final RestFailoverMonitor restFailoverMonitor =
+ private RestFailoverMonitor restFailoverMonitor =
      new RestFailoverMonitor();
  private long stateSince, highSince=-1, lowSince=-1, idleSince=-1, retryAt;
  private CompletableFuture<?> pending;
@@ -122,8 +124,55 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
   this.config=config;
   super.activate(context,config.id(),config.alias(),config.enabled());
  }
+
+ @Modified
+ private synchronized void modified(ComponentContext context, Config config) {
+     boolean sameDependencies =
+             this.config.id().equals(config.id())
+             && this.config.zaptec_id().equals(config.zaptec_id())
+             && this.config.tibber_id().equals(config.tibber_id())
+             && this.config.evse_id().equals(config.evse_id())
+             && this.config.cluster_id().equals(config.cluster_id())
+             && this.config.ess_id().equals(config.ess_id())
+             && this.config.stateDirectory().equals(config.stateDirectory());
+
+     if (!sameDependencies || this.configurationMismatch
+             || this.config.enabled() != config.enabled()) {
+         this.restFailoverMonitor = new RestFailoverMonitor();
+         this.highSince = -1;
+         this.lowSince = -1;
+         this.idleSince = -1;
+         this.blocked = true;
+         transition(State.START, this.monotonicMillis.getAsLong(),
+                 "Configuration lifecycle changed; revalidating ownership");
+         if (this.lastTibberInstance != null) {
+             this.armSnapshotBarrier(this.lastTibberInstance);
+         }
+     }
+
+     this.configurationMismatch = !sameDependencies;
+
+     if (!sameDependencies || !config.enabled()) {
+         if (this.zaptec != null) {
+             this.zaptec.setControlSuspended(true);
+             this.zaptec.setExternalControlActive(true);
+         }
+     }
+
+     if (!sameDependencies) {
+         LOG.error("Handover dependency change requires controlled reinitialization");
+         return;
+     }
+
+     super.modified(context, config.id(), config.alias(), config.enabled());
+     this.config = config;
+ }
+
  @Override @Deactivate protected synchronized void deactivate() {
-  if (this.zaptec!=null) this.zaptec.setExternalControlActive(true);
+  if (this.zaptec!=null) {
+   this.zaptec.setControlSuspended(true);
+   this.zaptec.setExternalControlActive(true);
+  }
   super.deactivate();
  }
  private void transition(State next,long now,String why) { if(state!=next){state=next;stateSince=now;} reason=why; }
@@ -228,7 +277,8 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
        this.restFailoverMonitor.isLocalControlAllowed());
 
   // Default to passive before resolving other dependencies, except established local ownership.
-  if (!this.restFailoverMonitor.isLocalControlAllowed()
+  if (this.configurationMismatch
+       || !this.restFailoverMonitor.isLocalControlAllowed()
        || state!=State.OPENEMS) {
     zaptec.setControlSuspended(true);
    }
@@ -282,8 +332,8 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
         case SUSPENDED -> {
          saveOwnership(TibberOwnershipStore.State.NONE);
          disableConfirmed=false;
-         highSince=-1;
-         transition(State.TIBBER,now,"Respect Tibber suspension");
+         transition(State.TAKEOVER,now,
+             "Tibber suspended; waiting for fresh feedback");
         }
        }
       }
@@ -352,14 +402,29 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
    boolean pvTakeover=holdingLocal
        ? lowSince<0 || elapsed(now,lowSince)<config.releaseSeconds()*1000L
        : high && elapsed(now,highSince)>=config.takeoverSeconds()*1000L;
-   boolean tibberSuspended = "suspended".equals(status);
-    boolean wantLocal=restLocalAllowed && (config.mode()==OwnershipMode.OPENEMS
+   boolean tibberPassive = "off".equals(status)
+       || "suspended".equals(status);
+    boolean wantLocal=!this.configurationMismatch && restLocalAllowed && (config.mode()==OwnershipMode.OPENEMS
        || (hybrid && !zaptec.isPhaseAbortLatched()
-          && !tibberSuspended && base==Mode.SURPLUS && connected
+          && base==Mode.SURPLUS && connected
            && (scheduleTakeover || minimumOwnership || pvTakeover)));
 
+   // Suspension means Smart Charging is enabled again,
+   // but does not revoke local control.
+   if(state==State.OPENEMS && healthy && freshFeedback
+       && pending==null && "suspended".equals(status)
+       && ownershipState==TibberOwnershipStore.State.DISABLED_BY_OPENEMS) {
+    saveOwnership(TibberOwnershipStore.State.NONE);
+    disableConfirmed=false;
+   }
+
    if(pending!=null && elapsed(now,pendingSince)>=config.timeoutSeconds()*1000L) pendingTimedOut=true;
-    if(pendingTimedOut) {
+    if(this.configurationMismatch) {
+     zaptec.setControlSuspended(true);
+     zaptec.setExternalControlActive(true);
+     transition(State.FAULT,now,
+         "Dependency change requires controlled reinitialization");
+    } else if(pendingTimedOut) {
      zaptec.setExternalControlActive(true);
      transition(State.FAULT,now,"Outstanding Tibber command timed out; waiting for completion");
     } else if(!valid || (hybrid&&base!=Mode.SURPLUS)) {
@@ -367,7 +432,7 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
      transition(State.FAULT,now,"Invalid feedback or Hybrid requires native SURPLUS");
     } else if(state==State.OPENEMS
           && healthy
-          && ("on".equals(status)||"suspended".equals(status))) {
+          && "on".equals(status)) {
        // External Tibber activation takes precedence over REST suspension.
        zaptec.setControlSuspended(true);
        zaptec.setExternalControlActive(true);
@@ -391,7 +456,7 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
      } else if(state==State.OPENEMS
        && restLocalAllowed
        && (!wantLocal || zaptec.isPreparingExternalControl())
-       && "off".equals(status)) {
+       && tibberPassive) {
      zaptec.setControlSuspended(false);
      if(zaptec.prepareExternalControl()) {
       zaptec.setExternalControlActive(true);
@@ -399,7 +464,7 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
      } else {
       reason="Preparing three-phase external control";
      }
-    } else if(state==State.OPENEMS && (!wantLocal||!"off".equals(status))) {
+    } else if(state==State.OPENEMS && (!wantLocal||!tibberPassive)) {
      zaptec.setExternalControlActive(true);
      transition(State.RETURN,now,"Release local control");
     } else if(state!=State.OPENEMS) {
@@ -464,8 +529,8 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
         retryAt=now+15000;
        } else if(zaptec.isControlQuiescent()) {
         if(wantLocal) {
-         if("off".equals(status)) {
-          transition(State.OPENEMS,now,"Tibber off confirmed");
+         if(tibberPassive) {
+          transition(State.OPENEMS,now,"Tibber passive confirmed: "+status);
          } else {
           saveOwnership(TibberOwnershipStore.State.DISABLING);
           disableConfirmed=false;
@@ -509,7 +574,7 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
    boolean scheduledGridLock=scheduleTakeover
        && (state==State.TAKEOVER || state==State.OPENEMS);
    boolean actualGridMode="Force".equalsIgnoreCase(actual)||"Minimum".equalsIgnoreCase(actual);
-   boolean lock=!restLocalAllowed || power==null || scheduledGridLock || (local
+   boolean lock=this.configurationMismatch || !restLocalAllowed || power==null || scheduledGridLock || (local
        ? (gridMode || actualGridMode) && localCharging : externalCharging);
    idleSince=lock?-1:(idleSince<0?now:idleSince);
    blocked=lock||(blocked&&elapsed(now,idleSince)<config.batteryReleaseSeconds()*1000L);

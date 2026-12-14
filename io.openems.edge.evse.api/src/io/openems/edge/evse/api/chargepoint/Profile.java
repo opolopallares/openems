@@ -21,7 +21,15 @@ public final class Profile {
 	 * Declares the Abilities of an {@link EvseChargePoint}.
 	 */
 	public static record ChargePointAbilities(ApplySetPoint.Ability applySetPoint, ApplyPhaseSwitch phaseSwitch,
-			boolean isEvConnected, boolean isReadyForCharging) {
+			boolean isEvConnected, boolean isReadyForCharging,
+			boolean requiresAllocatedPowerForStart) {
+
+		public ChargePointAbilities(ApplySetPoint.Ability applySetPoint,
+				ApplyPhaseSwitch phaseSwitch, boolean isEvConnected,
+				boolean isReadyForCharging) {
+			this(applySetPoint, phaseSwitch, isEvConnected,
+					isReadyForCharging, false);
+		}
 
 		public static final class Builder {
 
@@ -29,6 +37,7 @@ public final class Profile {
 			private ApplyPhaseSwitch phaseSwitch = null;
 			private boolean isEvConnected = false;
 			private boolean isReadyForCharging = false;
+			private boolean requiresAllocatedPowerForStart = false;
 
 			/**
 			 * Defines the {@link ApplySetPoint.Ability}.
@@ -111,9 +120,21 @@ public final class Profile {
 				return this;
 			}
 
+			/**
+			 * Requires explicit power allocation before starting charging.
+			 *
+			 * @param required whether allocated power is required
+			 * @return the {@link Builder}
+			 */
+			public Builder setRequiresAllocatedPowerForStart(boolean required) {
+				this.requiresAllocatedPowerForStart = required;
+				return this;
+			}
+
 			public ChargePointAbilities build() {
 				return new ChargePointAbilities(this.applySetPoint, this.phaseSwitch, this.isEvConnected,
-						this.isReadyForCharging);
+						this.isReadyForCharging,
+						this.requiresAllocatedPowerForStart);
 			}
 		}
 
@@ -128,7 +149,8 @@ public final class Profile {
 						json.getObject("applySetPoint", ApplySetPoint.Ability.serializer()), //
 						json.getObjectOrNull("phaseSwitch", ApplyPhaseSwitch.serializer()), //
 						json.getBoolean("isEvConnected"), //
-						json.getBoolean("isReadyForCharging"));
+						json.getBoolean("isReadyForCharging"), //
+						json.getOptionalBoolean("requiresAllocatedPowerForStart").orElse(false));
 			}, obj -> {
 				return obj == null //
 						? JsonNull.INSTANCE //
@@ -137,6 +159,8 @@ public final class Profile {
 								.add("phaseSwitch", ApplyPhaseSwitch.serializer().serialize(obj.phaseSwitch)) //
 								.addProperty("isEvConnected", obj.isEvConnected) //
 								.addProperty("isReadyForCharging", obj.isReadyForCharging) //
+								.addProperty("requiresAllocatedPowerForStart",
+										obj.requiresAllocatedPowerForStart) //
 								.build();
 			});
 		}

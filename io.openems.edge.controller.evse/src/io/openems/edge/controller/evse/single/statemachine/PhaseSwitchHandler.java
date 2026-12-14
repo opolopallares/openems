@@ -266,7 +266,17 @@ public abstract sealed class PhaseSwitchHandler extends StateHandler<EvseSingleS
 
 		if (direct && this.isPhaseSwitchCompleted(context)) {
 			context.setPhaseSwitchFailed.accept(false);
-			context.applyAdjustedActions(b -> b.setPhaseSwitch(null));
+
+			if (this.requiresTransitionPower()) {
+				if (!this.hasTransitionPowerBudget(context)) {
+					this.applyTransitionZeroActions(context);
+				}
+				// Regular allocation is still reserved for the phase switch.
+				// Keep the transition current until the next CHARGING cycle.
+			} else {
+				context.applyAdjustedActions(b -> b.setPhaseSwitch(null));
+			}
+
 			return SubStateMachine.State.FINISHED;
 		}
 

@@ -226,7 +226,7 @@ public class EvsePowerDistributionManager {
 				case FORCE_THREE_PHASE ->
 					currentPhase == Phase.SingleOrThreePhase.SINGLE_PHASE;
 				case AUTOMATIC ->
-					state == EvseSingleState.CHARGE_PAUSED
+					EvsePowerDistributionApplyHandler.isTransitionPowerStartState(state)
 							&& ability.direction() == (runParams.mode().isSurplusOrMinimum()
 									? ApplyPhaseSwitch.PhaseSwitchDirection.TO_SINGLE_PHASE
 									: ApplyPhaseSwitch.PhaseSwitchDirection.TO_THREE_PHASE);
@@ -248,6 +248,14 @@ public class EvsePowerDistributionManager {
 
 			if (params.sessionEnergyLimit() != null
 					&& params.chargeSession().getChargedWh() >= params.sessionEnergyLimit()) {
+				continue;
+			}
+
+			// A new phase transition must respect the surplus start delay.
+			// Already pending transitions remain budget-controlled.
+			if (!pending && runParams.mode() == Mode.SURPLUS
+					&& EvsePowerDistributionApplyHandler.isTransitionPowerStartState(state)
+					&& this.applyOnOffDelayToMode(runParams) == Mode.ZERO) {
 				continue;
 			}
 
@@ -361,7 +369,9 @@ public class EvsePowerDistributionManager {
 	protected static PowerDistributionEntry.Status mapDistributionStatus(RunParams params) {
 		if (!params.params().combinedAbilities().isReadyForCharging()) {
 			return PowerDistributionEntry.Status.NOT_AVAILABLE;
-		} else if (params.params().history().getAppearsToBeFullyCharged()) {
+		} else if (params.params().history().getAppearsToBeFullyCharged()
+				&& !params.params().combinedAbilities().chargePointAbilities()
+						.requiresAllocatedPowerForStart()) {
 			return PowerDistributionEntry.Status.CANNOT_ACCEPT_ENERGY;
 		} else {
 			return PowerDistributionEntry.Status.ACTIVE;
@@ -369,6 +379,15 @@ public class EvsePowerDistributionManager {
 	}
 
 	private ApplySetPoint.Ability.Watt applyMaxPower(ApplySetPoint.Ability.Watt setPoint, RunParams params) {
+		// Offer only minimum power to an apparently fully charged EV.
+		// The offer must participate in regular power distribution.
+		if (params.params().history().getAppearsToBeFullyCharged()
+				&& params.params().combinedAbilities().chargePointAbilities()
+						.requiresAllocatedPowerForStart()) {
+			setPoint = new ApplySetPoint.Ability.Watt(
+					setPoint.phase(), setPoint.min(), setPoint.min(), setPoint.step());
+		}
+
 		if (params.options().maxPower() != null && params.options().maxPower() < setPoint.max()) {
 			return new ApplySetPoint.Ability.Watt(setPoint.phase(), //
 					IntUtils.minInteger(setPoint.min(), params.options().maxPower()), //
@@ -387,6 +406,17 @@ public class EvsePowerDistributionManager {
 				if (blockReason != null) {
 					this.logTrace(params.params(), "Charge pause is currently not allowed: " + blockReason);
 					return Mode.MINIMUM;
+				}
+			}
+			case EvseSingleState.EV_CONNECTED,
+                             EvseSingleState.CHARGE_DISABLED -> {
+				if (params.params().combinedAbilities().chargePointAbilities()
+						.requiresAllocatedPowerForStart()) {
+					var blockReason = this.canStartSurplusCharging(params.params());
+					if (blockReason != null) {
+						this.logTrace(params.params(), "Initial charge start is currently not allowed: " + blockReason);
+						return Mode.ZERO;
+					}
 				}
 			}
 			case EvseSingleState.CHARGE_PAUSED -> {

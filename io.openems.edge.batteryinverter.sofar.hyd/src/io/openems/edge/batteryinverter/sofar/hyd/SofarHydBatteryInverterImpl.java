@@ -17,6 +17,7 @@ import org.osgi.service.component.annotations.ReferencePolicyOption;
 import org.osgi.service.metatype.annotations.Designate;
 
 import io.openems.common.exceptions.OpenemsError.OpenemsNamedException;
+import io.openems.common.exceptions.OpenemsRuntimeException;
 import io.openems.edge.bridge.modbus.api.AbstractOpenemsModbusComponent;
 import io.openems.edge.bridge.modbus.api.BridgeModbus;
 import io.openems.edge.bridge.modbus.api.ElementToChannelConverter;
@@ -109,8 +110,8 @@ public class SofarHydBatteryInverterImpl extends AbstractOpenemsModbusComponent
 	@Reference
 	private ConfigurationAdmin cm;
 
-	@Reference
-	private Power power;
+	@Reference(cardinality = ReferenceCardinality.OPTIONAL, policyOption = ReferencePolicyOption.GREEDY, policy = ReferencePolicy.DYNAMIC)
+	private volatile Power power;
 
 	@Reference(policy = ReferencePolicy.STATIC, policyOption = ReferencePolicyOption.GREEDY, cardinality = ReferenceCardinality.MANDATORY)
 	protected void setModbus(BridgeModbus modbus) {
@@ -328,7 +329,11 @@ public class SofarHydBatteryInverterImpl extends AbstractOpenemsModbusComponent
 
 	@Override
 	public Power getPower() {
-		return this.power;
+		final var power = this.power;
+		if (power == null) {
+			throw new OpenemsRuntimeException("Ess.Power is not yet available");
+		}
+		return power;
 	}
 
 	@Override

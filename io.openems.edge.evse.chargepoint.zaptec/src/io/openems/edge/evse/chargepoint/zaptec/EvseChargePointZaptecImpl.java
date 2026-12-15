@@ -2,6 +2,7 @@ package io.openems.edge.evse.chargepoint.zaptec;
 
 import static org.osgi.service.component.annotations.ConfigurationPolicy.REQUIRE;
 
+import java.io.IOException;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
@@ -82,6 +83,46 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
     private boolean preparingExternalControl;
     private long externalPreparationAcceptedAt;
 
+    private boolean preparingLocalControl;
+    private long localPreparationAcceptedAt;
+    private long localPreparationGeneration;
+
+    private ZaptecTakeoverStore takeoverStore;
+    private Integer takeoverOriginalCurrentMa;
+    private boolean takeoverStoreFault;
+
+    private enum TakeoverGuardState {
+        IDLE,
+        LOCKING,
+        LOCKED,
+        ZEROING,
+        STABILIZING,
+        UNLOCKING,
+        READY,
+        RECOVERY,
+        FAULT
+    }
+
+    private TakeoverGuardState takeoverGuardState =
+            TakeoverGuardState.IDLE;
+
+    private boolean takeoverGuardStartedAtZero;
+    private long takeoverGuardAcceptedAt;
+    private long takeoverGuardLastWrite;
+    private Instant takeoverGuardTimestampBeforeWrite;
+
+    private static final long TAKEOVER_STABILIZATION_MS = 30_000L;
+
+    private long takeoverStabilizationStartedAt;
+
+    private long takeoverRecoveryLastPoll;
+    private int takeoverRecoveryMatchingPolls;
+    private long takeoverRecoveryStartedAt;
+    private boolean takeoverRestoreExternalOwner;
+    private long takeoverRestoreLastWrite;
+    private long takeoverRestoreAcceptedAt;
+    private Instant takeoverRestoreTimestampBeforeWrite;
+
     private volatile boolean externalControlActive;
     private volatile boolean controlSuspended;
     private int phaseMode = -1;
@@ -108,6 +149,8 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
     private long currentRetryAt;
     private Integer lastAcceptedCurrent;
     private Integer reportedCurrentMa;
+    private Instant reportedCurrentTimestamp;
+    private long successfulChargerPollStartedAt;
     private Boolean finalStopActive;
     private long resumeStatePoll;
     private long lastResume;
@@ -143,12 +186,62 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                 config.password(),
                 config.chargerId(),
                 config.httpTimeoutSeconds());
+        this.initializeTakeoverStore();
         this.running = true;
+    }
+
+    private synchronized void initializeTakeoverStore() {
+        this.takeoverStore = null;
+        this.takeoverOriginalCurrentMa = null;
+        this.takeoverStoreFault = false;
+        this.takeoverGuardState = TakeoverGuardState.IDLE;
+
+        if (this.config.chargerId().isBlank()
+                || this.config.installationId().isBlank()) {
+            return;
+        }
+
+        try {
+            this.takeoverStore = new ZaptecTakeoverStore(
+                    this.config.takeoverStateDirectory(),
+                    this.config.id(),
+                    this.config.chargerId(),
+                    this.config.installationId());
+
+            this.takeoverOriginalCurrentMa =
+                    this.takeoverStore.load();
+
+            if (this.takeoverOriginalCurrentMa != null) {
+                this.takeoverGuardState =
+                        TakeoverGuardState.RECOVERY;
+
+                this.externalControlActive = true;
+                this.controlSuspended = true;
+
+                LOG.warn(
+                        "Zaptec takeover recovery pending: "
+                        + "original charger limit={} mA",
+                        this.takeoverOriginalCurrentMa);
+            }
+
+        } catch (IOException | RuntimeException e) {
+            this.takeoverStoreFault = true;
+            this.takeoverGuardState =
+                    TakeoverGuardState.FAULT;
+
+            this.externalControlActive = true;
+            this.controlSuspended = true;
+
+            LOG.error(
+                    "Zaptec takeover store initialization failed",
+                    e);
+        }
     }
 
     @Deactivate
     protected void deactivate() {
         this.running = false;
+        this.cancelLocalControlPreparation();
         this.httpBridgeFactory.unget(this.httpBridge);
         this.httpBridge = null;
         super.deactivate();
@@ -196,8 +289,11 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                     return;
                 }
 
-                this.processStates(states);
-                this.lastSuccessfulPoll = this.componentManager.getClock().millis();
+                synchronized (this) {
+                    this.processStates(states);
+                    this.successfulChargerPollStartedAt = now;
+                    this.lastSuccessfulPoll = this.componentManager.getClock().millis();
+                }
                 this.channel(EvseChargePointZaptec.ChannelId.API_CONNECTED)
                         .setNextValue(true);
             } catch (RuntimeException e) {
@@ -233,7 +329,11 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
     }
 
     private synchronized void checkPhaseSwitchTimeout() {
-        if (!this.running || !this.isEnabled() || this.isReadOnly()) {
+        if (!this.running
+                || !this.isEnabled()
+                || this.isReadOnly()
+                || this.isTakeoverRecoveryPending()
+                || this.preparingLocalControl) {
             return;
         }
 
@@ -426,6 +526,31 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                 && java.util.Objects.equals(this.installationAvailableCurrentL3Ma, ma);
     }
 
+    /**
+     * Determines whether a requested current reduces the
+     * effective installation current limit.
+     *
+     * Prefer an acknowledged write over an older REST poll.
+     * Never treat an identical acknowledged setpoint as
+     * a new reduction.
+     */
+    private boolean isCurrentReduction(int amps) {
+        if (this.lastAcceptedCurrent != null) {
+            if (amps == this.lastAcceptedCurrent) {
+                return false;
+            }
+
+            if (this.successfulInstallationPollStartedAt
+                    <= this.currentAcceptedAt) {
+                return amps < this.lastAcceptedCurrent;
+            }
+        }
+
+        return this.hasFreshInstallationState()
+                && this.installationAvailableCurrentMa != null
+                && amps * 1000 < this.installationAvailableCurrentMa;
+    }
+
     private boolean hasFreshInstallationState() {
         return this.config != null
                 && this.lastSuccessfulInstallationPoll > 0
@@ -440,6 +565,7 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
         this.phaseModeTimestamp = null;
         this.finalStopActive = null;
         this.reportedCurrentMa = null;
+        this.reportedCurrentTimestamp = null;
         this.chargerState = -1;
         this.chargerStateTimestamp = null;
         for (var element : states) {
@@ -535,7 +661,26 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                             .setNextValue(this.finalStopActive);
                 }
                 case 510 -> {
-                    this.reportedCurrentMa = (int) Math.round(Double.parseDouble(value) * 1000);
+                    double amps = Double.parseDouble(value);
+
+                    if (!Double.isFinite(amps)
+                            || amps < 0 || amps > 32) {
+                        this.reportedCurrentMa = null;
+                        this.reportedCurrentTimestamp = null;
+                        break;
+                    }
+
+                    this.reportedCurrentMa =
+                            (int) Math.round(amps * 1000);
+
+                    try {
+                        this.reportedCurrentTimestamp = LocalDateTime.parse(
+                                state.get("Timestamp").getAsString())
+                                .toInstant(ZoneOffset.UTC);
+                    } catch (RuntimeException e) {
+                        this.reportedCurrentTimestamp = null;
+                    }
+
                     this.channel(EvseChargePointZaptec.ChannelId.MAX_CHARGE_CURRENT)
                             .setNextValue(this.reportedCurrentMa);
                 }
@@ -574,6 +719,9 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                 // Keep other valid states if one value is malformed.
             }
         }
+
+        this.channel(EvseChargePointZaptec.ChannelId.MAX_CHARGE_CURRENT)
+                .setNextValue(this.reportedCurrentMa);
 
         this.resumeStatePoll = this.lastPoll;
 
@@ -713,6 +861,16 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
     public synchronized ChargePointAbilities getChargePointAbilities() {
         int chargerState = this.chargerState;
 
+        if (this.isTakeoverRecoveryPending()) {
+            return ChargePointAbilities.create()
+                    .setRequiresAllocatedPowerForStart(true)
+                    .setIsEvConnected(chargerState == 2
+                            || chargerState == 3
+                            || chargerState == 5)
+                    .setIsReadyForCharging(false)
+                    .build();
+        }
+
         var builder = ChargePointAbilities.create()
                 .setRequiresAllocatedPowerForStart(true)
                 .setIsEvConnected(chargerState == 2 || chargerState == 3 || chargerState == 5)
@@ -755,7 +913,10 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
             return;
         }
 
-        if (this.preparingExternalControl) {
+        if (this.preparingExternalControl
+                || this.preparingLocalControl
+                || this.takeoverStoreFault
+                || this.takeoverOriginalCurrentMa != null) {
             return;
         }
 
@@ -843,6 +1004,10 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
         // Never round an insufficient charging budget up to 6 A.
         int limited = Math.min(requested, this.maxCurrent());
         int amps = limited < 6 ? 0 : limited;
+        final boolean priorityReduction = amps >= 6
+                && !phasePending
+                && !phaseRequested
+                && this.isCurrentReduction(amps);
         long now = this.componentManager.getClock().millis();
         // Resume only on a live positive action, after a successful current write
         // and a subsequent poll confirming a positive limit and the stop flag.
@@ -891,7 +1056,8 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
             if (now - this.lastWrite < 10_000L) {
                 return;
             }
-        } else if (this.currentWriteFailures == 0
+        } else if (!priorityReduction
+                && this.currentWriteFailures == 0
                 && now - this.lastWrite
                 < (phasePending
                     ? 10000L
@@ -901,6 +1067,14 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                         : Math.max(1, this.config.currentUpdateIntervalSeconds()) * 1000L)) {
             return;
         }
+        if (priorityReduction) {
+            LOG.info("Zaptec priority current reduction: "
+                    + "accepted={} A, reported={} mA, target={} A",
+                    this.lastAcceptedCurrent,
+                    this.installationAvailableCurrentMa,
+                    amps);
+        }
+
         if (phasePending || phaseRequested) {
             LOG.info("Zaptec transition current write: input={} A, "
                     + "requested={} A, output={} A, budget={} W, "
@@ -1015,6 +1189,25 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                 && this.hasFreshInstallationState();
     }
 
+    /**
+     * Confirms a charger-specific current limit using a poll
+     * started after API acceptance and a newer observation.
+     */
+    private synchronized boolean isChargerCurrentConfirmed(
+            int expectedMa, long acceptedAt,
+            Instant timestampBeforeWrite) {
+
+        return acceptedAt > 0
+                && this.hasFreshState()
+                && this.successfulChargerPollStartedAt > acceptedAt
+                && this.reportedCurrentMa != null
+                && this.reportedCurrentMa == expectedMa
+                && this.reportedCurrentTimestamp != null
+                && timestampBeforeWrite != null
+                && this.reportedCurrentTimestamp.isAfter(
+                        timestampBeforeWrite);
+    }
+
     private boolean hasFreshState() {
         return this.config != null && this.lastSuccessfulPoll > 0
                 && this.componentManager.getClock().millis() - this.lastSuccessfulPoll
@@ -1031,9 +1224,683 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
         return this.preparingExternalControl;
     }
 
+    /**
+     * Protects the charger against uncontrolled charging
+     * while external smart charging is being disabled.
+     *
+     * The original charger limit must be persisted before
+     * issuing any charger-specific current limit command.
+     */
+    @Override
+    public synchronized boolean prepareTakeoverGuard() {
+        if (!this.running
+                || !this.isEnabled()
+                || !this.externalControlActive
+                || !this.controlSuspended
+                || this.config == null
+                || this.config.readOnly()
+                || this.config.maxCurrent() < 6
+                || this.takeoverStore == null
+                || this.takeoverStoreFault
+                || !this.isRestCommunicationHealthy()
+                || !this.hasInstallationControlCapability()
+                || this.writePending) {
+            return false;
+        }
+
+        final long now =
+                this.componentManager.getClock().millis();
+
+        if (this.takeoverGuardState == TakeoverGuardState.IDLE) {
+            if (!this.hasFreshState()
+                    || this.reportedCurrentMa == null
+                    || this.reportedCurrentTimestamp == null) {
+                return false;
+            }
+
+            final int originalMa = this.reportedCurrentMa;
+
+            try {
+                this.takeoverStore.save(originalMa);
+                this.takeoverOriginalCurrentMa = originalMa;
+            } catch (IOException | RuntimeException e) {
+                this.takeoverStoreFault = true;
+                this.takeoverGuardState = TakeoverGuardState.FAULT;
+                LOG.error("Zaptec takeover state could not be saved", e);
+                return false;
+            }
+
+            this.takeoverGuardTimestampBeforeWrite =
+                    this.reportedCurrentTimestamp;
+            this.takeoverGuardStartedAtZero = originalMa == 0;
+            this.takeoverGuardAcceptedAt = 0L;
+            this.takeoverGuardLastWrite = 0L;
+
+            LOG.info(
+                    "Zaptec takeover: persisted original limit={} mA",
+                    originalMa);
+
+            if (originalMa == 0) {
+                // Preserve an existing charger-specific stop.
+                this.takeoverGuardState = TakeoverGuardState.LOCKED;
+                return true;
+            }
+
+            this.takeoverGuardState = TakeoverGuardState.LOCKING;
+        }
+
+        if (this.takeoverGuardState == TakeoverGuardState.LOCKED) {
+            if (!this.hasFreshState()
+                    || this.reportedCurrentMa == null
+                    || this.reportedCurrentTimestamp == null) {
+                return false;
+            }
+
+            if (this.reportedCurrentMa == 0) {
+                return true;
+            }
+
+            this.restartTakeoverGuard();
+        }
+
+        if (this.takeoverGuardState != TakeoverGuardState.LOCKING) {
+            return false;
+        }
+
+        // Re-locking may start with an already zero charger limit.
+        // Confirm it with a fresh poll after successful acceptance.
+        if (this.takeoverGuardAcceptedAt > 0
+                && this.hasFreshState()
+                && this.successfulChargerPollStartedAt
+                        > this.takeoverGuardAcceptedAt
+                && Integer.valueOf(0).equals(this.reportedCurrentMa)
+                && this.reportedCurrentTimestamp != null
+                && this.reportedCurrentTimestamp.equals(
+                        this.takeoverGuardTimestampBeforeWrite)
+                && this.takeoverGuardStartedAtZero) {
+
+            this.takeoverGuardState = TakeoverGuardState.LOCKED;
+
+            LOG.info(
+                    "Zaptec takeover: existing zero-current guard reconfirmed");
+
+            return true;
+        }
+
+        // A failed HTTP response does not prove that the
+        // remote command was not executed.
+        if (this.isChargerCurrentConfirmed(
+                0,
+                Math.max(
+                        this.takeoverGuardLastWrite,
+                        this.takeoverGuardAcceptedAt),
+                this.takeoverGuardTimestampBeforeWrite)) {
+
+            this.takeoverGuardState = TakeoverGuardState.LOCKED;
+            LOG.info("Zaptec takeover: charger zero-current guard confirmed");
+            return true;
+        }
+
+        final long confirmationTimeout = Math.max(
+                30L, 3L * this.config.pollingIntervalSeconds())
+                * 1000L;
+
+        if (this.takeoverGuardLastWrite > 0
+                && now - this.takeoverGuardLastWrite
+                        < confirmationTimeout) {
+            return false;
+        }
+
+        this.takeoverGuardLastWrite = now;
+        this.takeoverGuardAcceptedAt = 0L;
+        this.writePending = true;
+
+        LOG.info("Zaptec takeover: setting charger limit to 0 A");
+
+        this.api.setMaxChargeCurrent(0F)
+                .whenComplete((result, error) -> {
+                    synchronized (this) {
+                        this.writePending = false;
+
+                        if (!this.running
+                                || this.takeoverGuardState
+                                    != TakeoverGuardState.LOCKING) {
+                            return;
+                        }
+
+                        if (error == null) {
+                            this.takeoverGuardAcceptedAt =
+                                    this.componentManager
+                                        .getClock().millis();
+
+                            LOG.info(
+                                    "Zaptec takeover: guard command accepted");
+                        } else {
+                            LOG.warn(
+                                    "Zaptec takeover: guard command outcome unknown",
+                                    error);
+                        }
+                    }
+                });
+
+        return false;
+    }
+
+    @Override
+    public synchronized boolean isTakeoverRecoveryPending() {
+        return this.takeoverStoreFault
+                || this.takeoverOriginalCurrentMa != null;
+    }
+
+    /**
+     * Resets a completed takeover without discarding any
+     * outstanding persistent restoration state.
+     */
+    @Override
+    public synchronized void resetTakeoverGuard() {
+        if (this.writePending
+                || this.isTakeoverRecoveryPending()
+                || this.takeoverGuardState != TakeoverGuardState.READY) {
+            return;
+        }
+
+        this.takeoverGuardState = TakeoverGuardState.IDLE;
+
+        this.takeoverGuardAcceptedAt = 0L;
+        this.takeoverGuardLastWrite = 0L;
+        this.takeoverGuardTimestampBeforeWrite = null;
+        this.takeoverGuardStartedAtZero = false;
+
+        this.takeoverRecoveryLastPoll = 0L;
+        this.takeoverRecoveryMatchingPolls = 0;
+        this.takeoverRecoveryStartedAt = 0L;
+        this.takeoverStabilizationStartedAt = 0L;
+        this.takeoverRestoreExternalOwner = false;
+
+        this.takeoverRestoreLastWrite = 0L;
+        this.takeoverRestoreAcceptedAt = 0L;
+        this.takeoverRestoreTimestampBeforeWrite = null;
+
+        this.cancelLocalControlPreparation();
+
+        LOG.info("Zaptec takeover guard reset");
+    }
+
+    /**
+     * Re-establishes a lost charger guard without replacing
+     * the original persistent charger current limit.
+     */
+    private void restartTakeoverGuard() {
+        this.cancelLocalControlPreparation();
+
+        this.takeoverStabilizationStartedAt = 0L;
+        this.takeoverGuardAcceptedAt = 0L;
+        this.takeoverGuardLastWrite = 0L;
+        this.takeoverGuardTimestampBeforeWrite =
+                this.reportedCurrentTimestamp;
+
+        this.takeoverGuardStartedAtZero =
+                this.hasFreshState()
+                && Integer.valueOf(0).equals(this.reportedCurrentMa);
+
+        this.takeoverGuardState = TakeoverGuardState.LOCKING;
+
+        LOG.warn(
+                "Zaptec takeover: charger guard lost; "
+                + "reported={} mA, original={} mA; re-locking",
+                this.reportedCurrentMa,
+                this.takeoverOriginalCurrentMa);
+    }
+
+    @Override
+    public synchronized boolean completeTakeoverGuard() {
+        if (this.takeoverGuardState == TakeoverGuardState.READY) {
+            return !this.isTakeoverRecoveryPending()
+                    && this.isInstallationCurrentConfirmed(0);
+        }
+
+        if (this.takeoverGuardState != TakeoverGuardState.LOCKED
+                && this.takeoverGuardState != TakeoverGuardState.ZEROING
+                && this.takeoverGuardState != TakeoverGuardState.STABILIZING
+                && this.takeoverGuardState != TakeoverGuardState.UNLOCKING) {
+            return false;
+        }
+
+        if (this.takeoverGuardState == TakeoverGuardState.LOCKED
+                || this.takeoverGuardState == TakeoverGuardState.ZEROING
+                || this.takeoverGuardState == TakeoverGuardState.STABILIZING) {
+
+            if (!this.hasFreshState()
+                    || this.reportedCurrentMa == null
+                    || this.reportedCurrentTimestamp == null) {
+
+                this.cancelLocalControlPreparation();
+                return false;
+            }
+
+            if (this.reportedCurrentMa != 0) {
+                this.restartTakeoverGuard();
+                return false;
+            }
+        }
+
+        return this.restoreTakeoverGuard(false, false);
+    }
+
+    /**
+     * Caller must establish fresh external ownership feedback.
+     * With an active external owner, restore only the charger limit
+     * without modifying the installation current.
+     */
+    @Override
+    public synchronized boolean recoverTakeoverGuard(
+            boolean externalOwnerActive) {
+        if (this.takeoverStoreFault) {
+            return false;
+        }
+
+        if (this.takeoverOriginalCurrentMa == null) {
+            return true;
+        }
+
+        if (this.writePending) {
+            return false;
+        }
+
+        if (this.takeoverGuardState != TakeoverGuardState.ZEROING
+                && this.takeoverGuardState != TakeoverGuardState.STABILIZING
+                && this.takeoverGuardState != TakeoverGuardState.UNLOCKING) {
+            this.takeoverGuardState = TakeoverGuardState.RECOVERY;
+        }
+
+        return this.restoreTakeoverGuard(externalOwnerActive, true);
+    }
+
+    private boolean restoreTakeoverGuard(
+            boolean externalOwnerActive,
+            boolean recovery) {
+        if (!this.running
+                || !this.isEnabled()
+                || !this.externalControlActive
+                || !this.controlSuspended
+                || this.config == null
+                || this.config.readOnly()
+                || this.config.maxCurrent() < 6
+                || this.takeoverStore == null
+                || this.takeoverStoreFault
+                || this.takeoverOriginalCurrentMa == null
+                || !this.isRestCommunicationHealthy()
+                || (!externalOwnerActive
+                    && !this.hasInstallationControlCapability())
+                || this.writePending) {
+            if (this.takeoverGuardState == TakeoverGuardState.STABILIZING) {
+                this.cancelLocalControlPreparation();
+            }
+            return false;
+        }
+
+        final long now =
+                this.componentManager.getClock().millis();
+
+        final int originalMa =
+                this.takeoverOriginalCurrentMa;
+
+        if (this.takeoverRestoreExternalOwner
+                != externalOwnerActive) {
+            this.cancelLocalControlPreparation();
+            this.takeoverGuardState = TakeoverGuardState.RECOVERY;
+            this.takeoverStabilizationStartedAt = 0L;
+            this.takeoverRestoreExternalOwner = externalOwnerActive;
+        }
+
+        if (this.takeoverGuardState != TakeoverGuardState.UNLOCKING) {
+            if (this.takeoverGuardState != TakeoverGuardState.ZEROING
+                    && this.takeoverGuardState != TakeoverGuardState.STABILIZING) {
+                this.cancelLocalControlPreparation();
+                this.takeoverStabilizationStartedAt = 0L;
+                this.takeoverGuardState = TakeoverGuardState.ZEROING;
+            }
+
+            if (externalOwnerActive) {
+                this.cancelLocalControlPreparation();
+                this.takeoverStabilizationStartedAt = 0L;
+
+            } else if (this.takeoverGuardState == TakeoverGuardState.ZEROING) {
+                if (!this.prepareLocalControl()) {
+                    return false;
+                }
+
+                this.takeoverStabilizationStartedAt = now;
+                this.takeoverGuardState = TakeoverGuardState.STABILIZING;
+
+                LOG.info(
+                        "Zaptec takeover: installation zero confirmed; "
+                        + "starting {} ms stabilization",
+                        TAKEOVER_STABILIZATION_MS);
+
+                return false;
+
+            } else {
+                if (!this.isInstallationCurrentConfirmed(0)) {
+                    LOG.info(
+                            "Zaptec takeover: stabilization interrupted; "
+                            + "installation zero no longer confirmed");
+
+                    this.cancelLocalControlPreparation();
+                    this.takeoverStabilizationStartedAt = 0L;
+                    this.takeoverGuardState = TakeoverGuardState.ZEROING;
+                    return false;
+                }
+
+                final long stabilizationDeadline =
+                        this.takeoverStabilizationStartedAt
+                                + TAKEOVER_STABILIZATION_MS;
+
+                if (now < stabilizationDeadline
+                        || this.successfulInstallationPollStartedAt
+                                <= stabilizationDeadline) {
+                    return false;
+                }
+
+                LOG.info(
+                        "Zaptec takeover: installation zero stabilized for {} ms",
+                        now - this.takeoverStabilizationStartedAt);
+            }
+
+            this.takeoverStabilizationStartedAt = 0L;
+            this.takeoverGuardState = TakeoverGuardState.UNLOCKING;
+
+            this.takeoverRecoveryStartedAt = now;
+            this.takeoverRecoveryLastPoll = 0L;
+            this.takeoverRecoveryMatchingPolls = 0;
+
+            this.takeoverRestoreLastWrite = 0L;
+            this.takeoverRestoreAcceptedAt = 0L;
+            this.takeoverRestoreTimestampBeforeWrite = null;
+
+            LOG.info(
+                    "Zaptec takeover: restoring charger limit={} mA, "
+                    + "externalOwnerActive={}",
+                    originalMa, externalOwnerActive);
+
+            return false;
+        }
+
+        // Recheck the installation limit throughout restoration.
+        if (!externalOwnerActive
+                && !this.isInstallationCurrentConfirmed(0)) {
+
+            if (!recovery) {
+                // The charger limit may already have been restored.
+                // Re-establish the guard before attempting another
+                // installation zero and stabilization sequence.
+                LOG.warn(
+                        "Zaptec takeover: installation zero lost "
+                        + "during unlocking; re-establishing guard");
+
+                this.restartTakeoverGuard();
+
+            } else {
+                this.cancelLocalControlPreparation();
+                this.takeoverStabilizationStartedAt = 0L;
+                this.takeoverGuardState = TakeoverGuardState.ZEROING;
+            }
+
+            return false;
+        }
+
+        if (!this.hasFreshState()
+                || this.reportedCurrentMa == null
+                || this.reportedCurrentTimestamp == null) {
+            this.takeoverRecoveryMatchingPolls = 0;
+            return false;
+        }
+
+        final long poll =
+                this.successfulChargerPollStartedAt;
+
+        final boolean matches =
+                this.reportedCurrentMa == originalMa;
+
+        if (matches) {
+            // Normal restoration: actual observation changed.
+            if (this.isChargerCurrentConfirmed(
+                    originalMa,
+                    Math.max(
+                            this.takeoverRestoreLastWrite,
+                            this.takeoverRestoreAcceptedAt),
+                    this.takeoverRestoreTimestampBeforeWrite)) {
+
+                return this.finishTakeoverRestoration(externalOwnerActive);
+            }
+
+            // Already restored, e.g. after a process restart.
+            // Require two distinct polls after entering restoration.
+            final long barrier = Math.max(
+                    this.takeoverRecoveryStartedAt,
+                    Math.max(
+                            this.takeoverRestoreLastWrite,
+                            this.takeoverRestoreAcceptedAt));
+
+            if (poll > barrier
+                    && poll > this.takeoverRecoveryLastPoll) {
+                this.takeoverRecoveryLastPoll = poll;
+                this.takeoverRecoveryMatchingPolls++;
+            }
+
+            if (this.takeoverRecoveryMatchingPolls >= 2) {
+                return this.finishTakeoverRestoration(externalOwnerActive);
+            }
+
+            return false;
+        }
+
+        this.takeoverRecoveryMatchingPolls = 0;
+        this.takeoverRecoveryLastPoll = poll;
+
+        final long confirmationTimeout = Math.max(
+                30L, 3L * this.config.pollingIntervalSeconds())
+                * 1000L;
+
+        if (this.takeoverRestoreLastWrite > 0
+                && now - this.takeoverRestoreLastWrite
+                        < confirmationTimeout) {
+            return false;
+        }
+
+        if (this.takeoverRestoreTimestampBeforeWrite == null) {
+            this.takeoverRestoreTimestampBeforeWrite =
+                    this.reportedCurrentTimestamp;
+        }
+
+        this.takeoverRestoreLastWrite = now;
+        this.takeoverRestoreAcceptedAt = 0L;
+        this.writePending = true;
+
+        LOG.info(
+                "Zaptec takeover: restoring charger limit={} mA",
+                originalMa);
+
+        this.api.setMaxChargeCurrent(originalMa / 1000F)
+                .whenComplete((result, error) -> {
+                    synchronized (this) {
+                        this.writePending = false;
+
+                        if (!this.running
+                                || this.takeoverGuardState
+                                    != TakeoverGuardState.UNLOCKING) {
+                            return;
+                        }
+
+                        if (error == null) {
+                            this.takeoverRestoreAcceptedAt =
+                                    this.componentManager
+                                        .getClock().millis();
+                        } else {
+                            LOG.warn(
+                                    "Zaptec takeover: restoration outcome unknown",
+                                    error);
+                        }
+                    }
+                });
+
+        return false;
+    }
+
+    private boolean finishTakeoverRestoration(
+            boolean externalOwnerActive) {
+        if (!externalOwnerActive
+                && (!this.isInstallationCurrentConfirmed(0)
+                    || this.successfulInstallationPollStartedAt
+                        <= Math.max(
+                                this.takeoverRecoveryStartedAt,
+                                Math.max(
+                                        this.takeoverRestoreLastWrite,
+                                        this.takeoverRestoreAcceptedAt)))) {
+            return false;
+        }
+
+        try {
+            this.takeoverStore.clear();
+        } catch (IOException | RuntimeException e) {
+            this.takeoverStoreFault = true;
+            this.takeoverGuardState = TakeoverGuardState.FAULT;
+
+            LOG.error(
+                    "Zaptec takeover: failed to clear recovery state",
+                    e);
+
+            return false;
+        }
+
+        LOG.info(
+                "Zaptec takeover: original charger limit restored={} mA",
+                this.takeoverOriginalCurrentMa);
+
+        this.takeoverOriginalCurrentMa = null;
+        this.takeoverGuardState = TakeoverGuardState.READY;
+
+        this.cancelLocalControlPreparation();
+
+        return true;
+    }
+
+    @Override
+    public synchronized boolean prepareLocalControl() {
+        if (!this.running
+                || !this.isEnabled()
+                || !this.externalControlActive
+                || !this.controlSuspended
+                || this.config == null
+                || this.config.readOnly()
+                || this.config.maxCurrent() < 6
+                || !this.isRestCommunicationHealthy()
+                || !this.hasInstallationControlCapability()) {
+            this.cancelLocalControlPreparation();
+            return false;
+        }
+
+        if (!this.preparingLocalControl) {
+            this.preparingLocalControl = true;
+            this.localPreparationAcceptedAt = 0L;
+            this.localPreparationGeneration++;
+            this.lastAcceptedCurrent = null;
+            this.currentAcceptedAt = 0L;
+            this.postPhaseReadyUntil = 0L;
+            this.postPhaseCurrentUpdateUntil = 0L;
+        }
+
+        if (this.writePending) {
+            return false;
+        }
+
+        if (this.localPreparationAcceptedAt > 0
+                && this.successfulInstallationPollStartedAt
+                        > this.localPreparationAcceptedAt
+                && this.isInstallationCurrentConfirmed(0)) {
+            return true;
+        }
+
+        final long now =
+                this.componentManager.getClock().millis();
+
+        final long confirmationTimeout = Math.max(
+                30L, 3L * this.config.pollingIntervalSeconds())
+                * 1000L;
+
+        if (this.localPreparationAcceptedAt > 0
+                && now - this.localPreparationAcceptedAt
+                        < confirmationTimeout) {
+            return false;
+        }
+
+        if (now - this.lastStopWrite < 10_000L) {
+            return false;
+        }
+
+        this.lastStopWrite = now;
+        this.lastWrite = now;
+        this.writePending = true;
+        this.localPreparationAcceptedAt = 0L;
+
+        final long generation =
+                this.localPreparationGeneration;
+
+        LOG.info("Zaptec preparing local control: setting 0 A");
+
+        this.api.setAvailableCurrent(
+                this.config.installationId(), 0)
+                .whenComplete((result, error) -> {
+                    synchronized (this) {
+                        this.writePending = false;
+
+                        if (!this.running
+                                || !this.preparingLocalControl
+                                || !this.externalControlActive
+                                || generation
+                                    != this.localPreparationGeneration) {
+                            return;
+                        }
+
+                        if (error == null) {
+                            this.localPreparationAcceptedAt =
+                                    this.componentManager
+                                        .getClock().millis();
+
+                            LOG.info(
+                                "Zaptec local control preparation accepted");
+                        } else {
+                            LOG.warn(
+                                "Zaptec local control preparation failed",
+                                error);
+                        }
+                    }
+                });
+
+        return false;
+    }
+
+    @Override
+    public synchronized void cancelLocalControlPreparation() {
+        if (this.takeoverGuardState == TakeoverGuardState.STABILIZING) {
+            this.takeoverGuardState = TakeoverGuardState.ZEROING;
+            this.takeoverStabilizationStartedAt = 0L;
+
+            LOG.info("Zaptec takeover: stabilization cancelled");
+        }
+
+        if (this.preparingLocalControl) {
+            this.localPreparationGeneration++;
+        }
+
+        this.preparingLocalControl = false;
+        this.localPreparationAcceptedAt = 0L;
+    }
+
     @Override
     public synchronized boolean prepareExternalControl() {
-        if (this.controlSuspended) {
+        if (this.isTakeoverRecoveryPending()
+                || this.controlSuspended) {
             return false;
         }
         this.preparingExternalControl = true;
@@ -1112,6 +1979,10 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
 
     @Override
     public synchronized void setControlSuspended(boolean suspended) {
+        if (!suspended && this.isTakeoverRecoveryPending()) {
+            return;
+        }
+
         if (this.controlSuspended == suspended) {
             return;
         }
@@ -1129,6 +2000,14 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
 
     @Override
     public synchronized void setExternalControlActive(boolean active) {
+        if (!active && this.isTakeoverRecoveryPending()) {
+            return;
+        }
+
+        if (!active) {
+            this.resetTakeoverGuard();
+        }
+
         if (active) {
             this.postPhaseReadyUntil = 0L;
             this.postPhaseCurrentUpdateUntil = 0L;
@@ -1175,7 +2054,11 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
     }
 
     @Override
-    public boolean isReadOnly() {
-        return this.externalControlActive || this.config == null || this.config.readOnly() || this.config.maxCurrent() < 6;
+    public synchronized boolean isReadOnly() {
+        return this.externalControlActive
+                || this.isTakeoverRecoveryPending()
+                || this.config == null
+                || this.config.readOnly()
+                || this.config.maxCurrent() < 6;
     }
 }

@@ -52,7 +52,8 @@ class EvseChargePointZaptecImplTest {
                 },
                 {
                     "StateId": 510,
-                    "ValueAsString": "16"
+                    "ValueAsString": "16",
+                    "Timestamp": "2026-12-08T12:00:00"
                 },
                 {
                     "StateId": 718,
@@ -77,6 +78,7 @@ class EvseChargePointZaptecImplTest {
 
         final List<String> requests = new ArrayList<>();
         final List<String> writes = new ArrayList<>();
+        final List<String> chargerWrites = new ArrayList<>();
 
         void register(DummyBridgeHttpBundle http) {
             http.fetcher().addEndpointHandler(endpoint -> {
@@ -123,10 +125,1006 @@ class EvseChargePointZaptecImplTest {
                         yield HttpResponse.ok("{}");
                     }
 
+                    case BASE + "/api/chargers/test-charger/update" -> {
+                        chargerWrites.add(endpoint.body());
+                        yield HttpResponse.ok("{}");
+                    }
+
                     default -> throw new AssertionError(
                             "Unexpected HTTP request: " + endpoint.url());
                 };
             });
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(
+            strings = {"ACTIVE", "PASSIVE", "BECOMES_ACTIVE"})
+    void testTakeoverRecoveryAfterRestart(
+            String scenario) throws Exception {
+
+        boolean externalOwnerActive =
+                "ACTIVE".equals(scenario);
+
+        final boolean becomesActive =
+                "BECOMES_ACTIVE".equals(scenario);
+
+        final int expectedInstallationWrites =
+                externalOwnerActive ? 0 : 1;
+
+        final var clock = createDummyClock();
+
+        final var http = DummyBridgeHttpBundle.of(
+                DummyBridgeHttpFactory.dummyBridgeHttpExecutor(
+                        clock, false));
+
+        final var zaptec = new SimulatedZaptec();
+
+        // Simulate a charger guard left behind by a crashed process.
+        zaptec.chargerState = CHARGER_STATE.replace(
+                "\"ValueAsString\": \"16\"",
+                "\"ValueAsString\": \"0\"");
+
+        zaptec.installation = INSTALLATION
+                .replace("\"AvailableCurrent\": 0",
+                        "\"AvailableCurrent\": 16")
+                .replace("\"AvailableCurrentPhase1\": 0",
+                        "\"AvailableCurrentPhase1\": 16")
+                .replace("\"AvailableCurrentPhase2\": 0",
+                        "\"AvailableCurrentPhase2\": 16")
+                .replace("\"AvailableCurrentPhase3\": 0",
+                        "\"AvailableCurrentPhase3\": 16");
+
+        final var directory = java.nio.file.Files
+                .createTempDirectory("zaptec-recovery-test-");
+
+        final var recoveryFile =
+                directory.resolve("evseChargePoint0.json");
+
+        final var store = new ZaptecTakeoverStore(
+                directory.toString(),
+                "evseChargePoint0",
+                "test-charger",
+                "test-installation");
+
+        // Persist the original 20 A charger limit.
+        store.save(20000);
+
+        assertTrue(java.nio.file.Files.exists(recoveryFile));
+
+        zaptec.register(http);
+
+        final var sut = new EvseChargePointZaptecImpl();
+
+        final var test = new ComponentTest(sut)
+                .addReference("componentManager",
+                        new DummyComponentManager(clock))
+                .addReference("httpBridgeFactory", http.factory())
+                .activate(MyConfig.create()
+                        .setId("evseChargePoint0")
+                        .setUsername("test-user")
+                        .setPassword("test-password")
+                        .setChargerId("test-charger")
+                        .setInstallationId("test-installation")
+                        .setReadOnly(false)
+                        .setStartWithExternalControl(true)
+                        .setPhaseSwitchEnabled(true)
+                        .setMaxCurrent(16)
+                        .setTakeoverStateDirectory(directory.toString())
+                        .build());
+
+        final Runnable flush = () -> {
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+        };
+
+        final Runnable poll = () -> {
+            sut.handleEvent(new Event(
+                    EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                    java.util.Map.of()));
+
+            flush.run();
+        };
+
+        try {
+            // Persistent state must be loaded at activation.
+            assertTrue(sut.isTakeoverRecoveryPending());
+
+            clock.leap(301, ChronoUnit.SECONDS);
+            poll.run();
+            test.next(new TestCase());
+
+            assertTrue(sut.isRestCommunicationHealthy());
+            assertTrue(sut.isControlQuiescent());
+
+            // Recovery must not be mistaken for a new takeover.
+            assertTrue(!sut.prepareTakeoverGuard());
+            assertTrue(!sut.completeTakeoverGuard());
+
+            assertEquals(0, zaptec.chargerWrites.size());
+            assertEquals(0, zaptec.writes.size());
+
+            // Start owner-aware recovery.
+            assertTrue(!sut.recoverTakeoverGuard(
+                    externalOwnerActive));
+
+            flush.run();
+
+            if (externalOwnerActive) {
+                // Tibber owns the installation current.
+                // Do not write to the installation.
+                assertEquals(0, zaptec.writes.size());
+
+            } else {
+                // Passive external owner: establish installation zero
+                // before restoring the charger limit.
+                assertEquals(1, zaptec.writes.size());
+                assertEquals(0, zaptec.chargerWrites.size());
+
+                assertTrue(!sut.recoverTakeoverGuard(false));
+
+                clock.leap(10, ChronoUnit.SECONDS);
+                poll.run();
+                test.next(new TestCase());
+
+                assertTrue(!sut.recoverTakeoverGuard(false));
+                assertEquals(0, zaptec.chargerWrites.size());
+
+                if (becomesActive) {
+                    // Tibber resumes ownership before installation
+                    // zero has been confirmed.
+                    externalOwnerActive = true;
+
+                    assertTrue(!sut.recoverTakeoverGuard(true));
+
+                    flush.run();
+
+                    assertEquals(1, zaptec.writes.size());
+                    assertEquals(0, zaptec.chargerWrites.size());
+
+                    // Installation deliberately remains at 16 A.
+
+                } else {
+                    zaptec.installation = INSTALLATION;
+
+                    clock.leap(10, ChronoUnit.SECONDS);
+                    poll.run();
+                    test.next(new TestCase());
+
+                    assertTrue(!sut.recoverTakeoverGuard(false));
+
+                    // Passive recovery must stabilize installation zero.
+                    clock.leap(20, ChronoUnit.SECONDS);
+                    poll.run();
+                    test.next(new TestCase());
+
+                    assertTrue(!sut.recoverTakeoverGuard(false));
+                    flush.run();
+
+                    assertEquals(0, zaptec.chargerWrites.size());
+
+                    clock.leap(20, ChronoUnit.SECONDS);
+                    poll.run();
+                    test.next(new TestCase());
+
+                    assertTrue(!sut.recoverTakeoverGuard(false));
+                    assertEquals(0, zaptec.chargerWrites.size());
+                }
+            }
+
+            // Restore the original charger limit.
+            assertTrue(!sut.recoverTakeoverGuard(
+                    externalOwnerActive));
+
+            flush.run();
+
+            assertEquals(1, zaptec.chargerWrites.size());
+
+            final var restoreWrite = com.google.gson.JsonParser
+                    .parseString(zaptec.chargerWrites.getLast())
+                    .getAsJsonObject();
+
+            assertEquals(20,
+                    restoreWrite.get("maxChargeCurrent").getAsInt());
+
+            assertTrue(sut.isTakeoverRecoveryPending());
+            assertTrue(java.nio.file.Files.exists(recoveryFile));
+
+            // HTTP acknowledgement alone is insufficient.
+            assertTrue(!sut.recoverTakeoverGuard(
+                    externalOwnerActive));
+
+            clock.leap(10, ChronoUnit.SECONDS);
+            poll.run();
+            test.next(new TestCase());
+
+            assertTrue(!sut.recoverTakeoverGuard(
+                    externalOwnerActive));
+
+            assertTrue(java.nio.file.Files.exists(recoveryFile));
+
+            // Confirm the restored charger limit.
+            zaptec.chargerState = CHARGER_STATE
+                    .replace("\"ValueAsString\": \"16\"",
+                            "\"ValueAsString\": \"20\"")
+                    .replace(
+                            "\"Timestamp\": \"2026-12-08T12:00:00\"",
+                            "\"Timestamp\": \"2026-12-08T12:01:00\"");
+
+            clock.leap(10, ChronoUnit.SECONDS);
+            poll.run();
+            test.next(new TestCase());
+
+            assertTrue(sut.recoverTakeoverGuard(
+                    externalOwnerActive));
+
+            assertTrue(!sut.isTakeoverRecoveryPending());
+            assertTrue(!java.nio.file.Files.exists(recoveryFile));
+
+            assertEquals(1, zaptec.chargerWrites.size());
+
+            // No installation writes after external ownership
+            // becomes active.
+            assertEquals(expectedInstallationWrites,
+                    zaptec.writes.size());
+
+            sut.resetTakeoverGuard();
+
+            // Repeated recovery must be harmless.
+            assertTrue(sut.recoverTakeoverGuard(
+                    externalOwnerActive));
+
+            flush.run();
+
+            assertEquals(1, zaptec.chargerWrites.size());
+            assertEquals(expectedInstallationWrites,
+                    zaptec.writes.size());
+
+        } finally {
+            test.deactivate();
+
+            java.nio.file.Files.deleteIfExists(recoveryFile);
+            java.nio.file.Files.deleteIfExists(directory);
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(
+            strings = {
+                "NORMAL",
+                "LATE_CURRENT",
+                "REST_FAILURE",
+                "CANCELLED",
+                "GUARD_LOST",
+                "UNLOCK_BEFORE_RESTORE",
+                "UNLOCK_AFTER_RESTORE"
+            })
+    void testTakeoverGuardLifecycle(String scenario)
+            throws Exception {
+
+        final boolean unlockBefore =
+                "UNLOCK_BEFORE_RESTORE".equals(scenario);
+        final boolean unlockAfter =
+                "UNLOCK_AFTER_RESTORE".equals(scenario);
+        final boolean unlockInterrupted = unlockBefore || unlockAfter;
+
+        final boolean interrupted =
+                !"NORMAL".equals(scenario) && !unlockInterrupted;
+
+        final boolean guardLost = "GUARD_LOST".equals(scenario);
+        final int guardWrites = guardLost ? 2 : 1;
+
+        final int expectedInstallationWrites =
+                interrupted || unlockInterrupted ? 2 : 1;
+
+        final int expectedRestorationWrites =
+                guardWrites
+                + (unlockInterrupted ? 1 : 0)
+                + (unlockAfter ? 1 : 0)
+                + 1;
+
+        final var clock = createDummyClock();
+
+        final var http = DummyBridgeHttpBundle.of(
+                DummyBridgeHttpFactory.dummyBridgeHttpExecutor(
+                        clock, false));
+
+        final var zaptec = new SimulatedZaptec();
+
+        // Deliberately use 20 A instead of a default value.
+        zaptec.chargerState = CHARGER_STATE.replace(
+                "\"ValueAsString\": \"16\"",
+                "\"ValueAsString\": \"20\"");
+
+        final var originalChargerState = zaptec.chargerState;
+
+        zaptec.installation = INSTALLATION
+                .replace("\"AvailableCurrent\": 0",
+                        "\"AvailableCurrent\": 16")
+                .replace("\"AvailableCurrentPhase1\": 0",
+                        "\"AvailableCurrentPhase1\": 16")
+                .replace("\"AvailableCurrentPhase2\": 0",
+                        "\"AvailableCurrentPhase2\": 16")
+                .replace("\"AvailableCurrentPhase3\": 0",
+                        "\"AvailableCurrentPhase3\": 16");
+
+        final var directory = java.nio.file.Files
+                .createTempDirectory("zaptec-guard-test-");
+
+        final var recoveryFile =
+                directory.resolve("evseChargePoint0.json");
+
+        zaptec.register(http);
+
+        final var sut = new EvseChargePointZaptecImpl();
+
+        final var test = new ComponentTest(sut)
+                .addReference("componentManager",
+                        new DummyComponentManager(clock))
+                .addReference("httpBridgeFactory", http.factory())
+                .activate(MyConfig.create()
+                        .setId("evseChargePoint0")
+                        .setUsername("test-user")
+                        .setPassword("test-password")
+                        .setChargerId("test-charger")
+                        .setInstallationId("test-installation")
+                        .setReadOnly(false)
+                        .setStartWithExternalControl(true)
+                        .setPhaseSwitchEnabled(true)
+                        .setMaxCurrent(16)
+                        .setTakeoverStateDirectory(directory.toString())
+                        .build());
+
+        final Runnable flush = () -> {
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+        };
+
+        final Runnable poll = () -> {
+            sut.handleEvent(new Event(
+                    EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                    java.util.Map.of()));
+
+            flush.run();
+        };
+
+        try {
+            clock.leap(301, ChronoUnit.SECONDS);
+            poll.run();
+            test.next(new TestCase());
+
+            sut.setControlSuspended(true);
+
+            assertTrue(sut.isRestCommunicationHealthy());
+            assertTrue(sut.isControlQuiescent());
+
+            assertTrue(!sut.isTakeoverRecoveryPending());
+            assertTrue(!java.nio.file.Files.exists(recoveryFile));
+
+            // Initiate guard. Persist the original limit
+            // before executing the asynchronous HTTP request.
+            assertTrue(!sut.prepareTakeoverGuard());
+
+            assertTrue(sut.isTakeoverRecoveryPending());
+            assertTrue(java.nio.file.Files.exists(recoveryFile));
+
+            final var persisted = com.google.gson.JsonParser
+                    .parseString(java.nio.file.Files.readString(
+                            recoveryFile))
+                    .getAsJsonObject();
+
+            assertEquals(20000,
+                    persisted.get("originalCurrentMa").getAsInt());
+
+            flush.run();
+
+            assertEquals(1, zaptec.chargerWrites.size());
+            assertEquals(0, zaptec.writes.size());
+
+            final var guardWrite = com.google.gson.JsonParser
+                    .parseString(zaptec.chargerWrites.getLast())
+                    .getAsJsonObject();
+
+            assertEquals(0,
+                    guardWrite.get("maxChargeCurrent").getAsInt());
+
+            // HTTP acknowledgement alone is insufficient.
+            assertTrue(!sut.prepareTakeoverGuard());
+
+            // Fresh poll still reports the original limit.
+            clock.leap(10, ChronoUnit.SECONDS);
+            poll.run();
+            test.next(new TestCase());
+
+            assertTrue(!sut.prepareTakeoverGuard());
+
+            // Zero current with an unchanged observation timestamp
+            // must not confirm the guard.
+            zaptec.chargerState = originalChargerState.replace(
+                    "\"ValueAsString\": \"20\"",
+                    "\"ValueAsString\": \"0\"");
+
+            clock.leap(10, ChronoUnit.SECONDS);
+            poll.run();
+            test.next(new TestCase());
+
+            assertTrue(!sut.prepareTakeoverGuard());
+
+            // A newer observation confirms the charger guard.
+            zaptec.chargerState = zaptec.chargerState.replace(
+                    "\"Timestamp\": \"2026-12-08T12:00:00\"",
+                    "\"Timestamp\": \"2026-12-08T12:00:30\"");
+
+            clock.leap(10, ChronoUnit.SECONDS);
+            poll.run();
+            test.next(new TestCase());
+
+            assertTrue(sut.prepareTakeoverGuard());
+
+            assertTrue(sut.isTakeoverRecoveryPending());
+            assertTrue(java.nio.file.Files.exists(recoveryFile));
+
+            assertEquals(1, zaptec.chargerWrites.size());
+            assertEquals(0, zaptec.writes.size());
+
+
+            // Tibber is now passive, but its installation limit
+            // still permits 16 A.
+            assertTrue(!sut.completeTakeoverGuard());
+
+            flush.run();
+
+            assertEquals(1, zaptec.writes.size());
+            assertEquals(1, zaptec.chargerWrites.size());
+
+            final var installationWrite = com.google.gson.JsonParser
+                    .parseString(zaptec.writes.getLast())
+                    .getAsJsonObject();
+
+            assertEquals(0,
+                    installationWrite.get("availableCurrent").getAsInt());
+
+            // HTTP acknowledgement must not release the guard.
+            assertTrue(!sut.completeTakeoverGuard());
+
+            clock.leap(10, ChronoUnit.SECONDS);
+            poll.run();
+            test.next(new TestCase());
+
+            assertTrue(!sut.completeTakeoverGuard());
+            assertEquals(1, zaptec.chargerWrites.size());
+
+            // Installation now confirms zero on all phases.
+            zaptec.installation = INSTALLATION;
+
+            clock.leap(10, ChronoUnit.SECONDS);
+            poll.run();
+            test.next(new TestCase());
+
+            assertTrue(!sut.completeTakeoverGuard());
+
+            // Stabilization has started. The charger guard
+            // must remain active.
+            assertTrue(!sut.completeTakeoverGuard());
+            flush.run();
+
+            assertEquals(1, zaptec.chargerWrites.size());
+
+            if (interrupted) {
+                clock.leap(10, ChronoUnit.SECONDS);
+
+                switch (scenario) {
+                    case "LATE_CURRENT" -> {
+                        zaptec.installation = INSTALLATION
+                                .replace(
+                                        "\"AvailableCurrent\": 0",
+                                        "\"AvailableCurrent\": 16")
+                                .replace(
+                                        "\"AvailableCurrentPhase1\": 0",
+                                        "\"AvailableCurrentPhase1\": 16")
+                                .replace(
+                                        "\"AvailableCurrentPhase2\": 0",
+                                        "\"AvailableCurrentPhase2\": 16")
+                                .replace(
+                                        "\"AvailableCurrentPhase3\": 0",
+                                        "\"AvailableCurrentPhase3\": 16");
+
+                        poll.run();
+                        test.next(new TestCase());
+
+                        assertTrue(!sut.completeTakeoverGuard());
+                    }
+
+                    case "REST_FAILURE" -> {
+                        zaptec.failInstallationPoll = true;
+
+                        // Exceed the installation freshness timeout.
+                        clock.leap(60, ChronoUnit.SECONDS);
+                        poll.run();
+                        test.next(new TestCase());
+
+                        assertTrue(!sut.completeTakeoverGuard());
+
+                        zaptec.failInstallationPoll = false;
+                    }
+
+                    case "CANCELLED" -> {
+                        sut.cancelLocalControlPreparation();
+                    }
+
+                    case "GUARD_LOST" -> {
+                        final var lockedChargerState = zaptec.chargerState;
+
+                        zaptec.chargerState = originalChargerState
+                                .replace(
+                                        "\"ValueAsString\": \"20\"",
+                                        "\"ValueAsString\": \"32\"")
+                                .replace(
+                                        "2026-12-08T12:00:00",
+                                        "2026-12-08T12:00:40");
+
+                        poll.run();
+                        test.next(new TestCase());
+
+                        assertTrue(!sut.completeTakeoverGuard());
+
+                        // The controller requests guard preparation again.
+                        assertTrue(!sut.prepareTakeoverGuard());
+                        flush.run();
+
+                        assertEquals(2, zaptec.chargerWrites.size());
+
+                        final var relockWrite = com.google.gson.JsonParser
+                                .parseString(zaptec.chargerWrites.getLast())
+                                .getAsJsonObject();
+
+                        assertEquals(0,
+                                relockWrite.get("maxChargeCurrent").getAsInt());
+
+                        // Preserve the original persistent limit.
+                        final var saved = com.google.gson.JsonParser
+                                .parseString(java.nio.file.Files.readString(
+                                        recoveryFile))
+                                .getAsJsonObject();
+
+                        assertEquals(20000,
+                                saved.get("originalCurrentMa").getAsInt());
+
+                        // HTTP acknowledgement is insufficient.
+                        assertTrue(!sut.prepareTakeoverGuard());
+                        assertTrue(!sut.completeTakeoverGuard());
+
+                        // Confirm the renewed guard with a newer observation.
+                        zaptec.chargerState = lockedChargerState.replace(
+                                "2026-12-08T12:00:30",
+                                "2026-12-08T12:00:50");
+
+                        clock.leap(10, ChronoUnit.SECONDS);
+                        poll.run();
+                        test.next(new TestCase());
+
+                        assertTrue(sut.prepareTakeoverGuard());
+                    }
+
+                    default -> throw new AssertionError(scenario);
+                }
+
+                flush.run();
+
+                // The charger-specific guard must remain active.
+                assertEquals(guardWrites, zaptec.chargerWrites.size());
+                assertTrue(sut.isTakeoverRecoveryPending());
+                assertTrue(java.nio.file.Files.exists(recoveryFile));
+
+                // Recover communication and re-establish zero.
+                zaptec.installation = INSTALLATION;
+
+                clock.leap(10, ChronoUnit.SECONDS);
+                poll.run();
+                test.next(new TestCase());
+
+                assertTrue(!sut.completeTakeoverGuard());
+                flush.run();
+
+                // Require a fresh poll after the new zero write.
+                clock.leap(10, ChronoUnit.SECONDS);
+                poll.run();
+                test.next(new TestCase());
+
+                assertTrue(!sut.completeTakeoverGuard());
+                flush.run();
+
+                assertEquals(guardWrites, zaptec.chargerWrites.size());
+                assertEquals(2, zaptec.writes.size());
+            }
+
+            // Still within the stabilization interval.
+            clock.leap(20, ChronoUnit.SECONDS);
+            poll.run();
+            test.next(new TestCase());
+
+            assertTrue(!sut.completeTakeoverGuard());
+            flush.run();
+
+            assertEquals(guardWrites, zaptec.chargerWrites.size());
+
+            // Elapsed time alone is insufficient.
+            clock.leap(10, ChronoUnit.SECONDS);
+
+            assertTrue(!sut.completeTakeoverGuard());
+            flush.run();
+
+            assertEquals(guardWrites, zaptec.chargerWrites.size());
+
+            // Require a new poll started after the deadline.
+            clock.leap(10, ChronoUnit.SECONDS);
+            poll.run();
+            test.next(new TestCase());
+
+            assertTrue(!sut.completeTakeoverGuard());
+
+            if (unlockInterrupted) {
+                final var lockedChargerState = zaptec.chargerState;
+
+                if (unlockAfter) {
+                    // Restore the original limit before the interruption.
+                    assertTrue(!sut.completeTakeoverGuard());
+                    flush.run();
+
+                    assertEquals(2, zaptec.chargerWrites.size());
+
+                    zaptec.chargerState = originalChargerState.replace(
+                            "2026-12-08T12:00:00",
+                            "2026-12-08T12:00:40");
+                }
+
+                // Simulate a delayed external installation write.
+                zaptec.installation = INSTALLATION
+                        .replace("\"AvailableCurrent\": 0",
+                                "\"AvailableCurrent\": 16")
+                        .replace("\"AvailableCurrentPhase1\": 0",
+                                "\"AvailableCurrentPhase1\": 16")
+                        .replace("\"AvailableCurrentPhase2\": 0",
+                                "\"AvailableCurrentPhase2\": 16")
+                        .replace("\"AvailableCurrentPhase3\": 0",
+                                "\"AvailableCurrentPhase3\": 16");
+
+                clock.leap(10, ChronoUnit.SECONDS);
+                poll.run();
+                test.next(new TestCase());
+
+                // Abort unlocking and re-establish the charger guard.
+                assertTrue(!sut.completeTakeoverGuard());
+                assertTrue(!sut.prepareTakeoverGuard());
+                flush.run();
+
+                final int relockWrites = unlockAfter ? 3 : 2;
+
+                assertEquals(relockWrites, zaptec.chargerWrites.size());
+                assertEquals(1, zaptec.writes.size());
+
+                final var relockWrite = com.google.gson.JsonParser
+                        .parseString(zaptec.chargerWrites.getLast())
+                        .getAsJsonObject();
+
+                assertEquals(0,
+                        relockWrite.get("maxChargeCurrent").getAsInt());
+
+                // Original persistent limit must remain unchanged.
+                final var saved = com.google.gson.JsonParser
+                        .parseString(java.nio.file.Files.readString(
+                                recoveryFile))
+                        .getAsJsonObject();
+
+                assertEquals(20000,
+                        saved.get("originalCurrentMa").getAsInt());
+
+                assertTrue(sut.isTakeoverRecoveryPending());
+
+                // HTTP acknowledgement alone is insufficient.
+                assertTrue(!sut.prepareTakeoverGuard());
+                assertTrue(!sut.completeTakeoverGuard());
+
+                if (unlockAfter) {
+                    // A changed charger limit requires a newer observation.
+                    zaptec.chargerState = lockedChargerState.replace(
+                            "2026-12-08T12:00:30",
+                            "2026-12-08T12:00:50");
+                } else {
+                    // Already zero: observation timestamp stays unchanged.
+                    zaptec.chargerState = lockedChargerState;
+                }
+
+                clock.leap(10, ChronoUnit.SECONDS);
+                poll.run();
+                test.next(new TestCase());
+
+                assertTrue(sut.prepareTakeoverGuard());
+
+                // Only now may installation zero be established again.
+                assertTrue(!sut.completeTakeoverGuard());
+                flush.run();
+
+                assertEquals(2, zaptec.writes.size());
+                assertEquals(relockWrites, zaptec.chargerWrites.size());
+
+                zaptec.installation = INSTALLATION;
+
+                clock.leap(10, ChronoUnit.SECONDS);
+                poll.run();
+                test.next(new TestCase());
+
+                assertTrue(!sut.completeTakeoverGuard());
+
+                // A completely new stabilization interval is required.
+                clock.leap(20, ChronoUnit.SECONDS);
+                poll.run();
+                test.next(new TestCase());
+
+                assertTrue(!sut.completeTakeoverGuard());
+                flush.run();
+
+                assertEquals(relockWrites, zaptec.chargerWrites.size());
+
+                clock.leap(10, ChronoUnit.SECONDS);
+
+                assertTrue(!sut.completeTakeoverGuard());
+                flush.run();
+
+                assertEquals(relockWrites, zaptec.chargerWrites.size());
+
+                // Fresh poll after the new stabilization deadline.
+                clock.leap(10, ChronoUnit.SECONDS);
+                poll.run();
+                test.next(new TestCase());
+
+                assertTrue(!sut.completeTakeoverGuard());
+                assertEquals(relockWrites, zaptec.chargerWrites.size());
+            }
+
+            // Restoration of the original charger limit may begin.
+            assertTrue(!sut.completeTakeoverGuard());
+
+            flush.run();
+
+            assertEquals(expectedRestorationWrites,
+                    zaptec.chargerWrites.size());
+
+            final var restoreWrite = com.google.gson.JsonParser
+                    .parseString(zaptec.chargerWrites.getLast())
+                    .getAsJsonObject();
+
+            assertEquals(20,
+                    restoreWrite.get("maxChargeCurrent").getAsInt());
+
+            // Keep persistent recovery state until confirmation.
+            assertTrue(sut.isTakeoverRecoveryPending());
+            assertTrue(java.nio.file.Files.exists(recoveryFile));
+
+            assertTrue(!sut.completeTakeoverGuard());
+
+            clock.leap(10, ChronoUnit.SECONDS);
+            poll.run();
+            test.next(new TestCase());
+
+            assertTrue(!sut.completeTakeoverGuard());
+            assertTrue(java.nio.file.Files.exists(recoveryFile));
+
+            // Confirm restoration with a newer observation.
+            zaptec.chargerState = originalChargerState.replace(
+                    "\"Timestamp\": \"2026-12-08T12:00:00\"",
+                    "\"Timestamp\": \"2026-12-08T12:01:00\"");
+
+            clock.leap(10, ChronoUnit.SECONDS);
+            poll.run();
+            test.next(new TestCase());
+
+            assertTrue(sut.completeTakeoverGuard());
+
+            assertTrue(!sut.isTakeoverRecoveryPending());
+            assertTrue(!java.nio.file.Files.exists(recoveryFile));
+
+            assertEquals(expectedInstallationWrites, zaptec.writes.size());
+            assertEquals(expectedRestorationWrites, zaptec.chargerWrites.size());
+
+            // Repeated completion must not issue additional writes.
+            assertTrue(sut.completeTakeoverGuard());
+
+            flush.run();
+
+            assertEquals(expectedInstallationWrites, zaptec.writes.size());
+            assertEquals(expectedRestorationWrites, zaptec.chargerWrites.size());
+
+            // Release local ownership and simulate a later
+            // handover back to external control.
+            sut.setExternalControlActive(false);
+            sut.setControlSuspended(false);
+
+            sut.setControlSuspended(true);
+            sut.setExternalControlActive(true);
+
+            // A second takeover must create a new persistent
+            // guard and must not reuse the previous confirmation.
+            assertTrue(!sut.prepareTakeoverGuard());
+
+            assertTrue(sut.isTakeoverRecoveryPending());
+            assertTrue(java.nio.file.Files.exists(recoveryFile));
+
+            flush.run();
+
+            assertEquals(expectedRestorationWrites + 1, zaptec.chargerWrites.size());
+
+            final var secondGuardWrite = com.google.gson.JsonParser
+                    .parseString(zaptec.chargerWrites.getLast())
+                    .getAsJsonObject();
+
+            assertEquals(0,
+                    secondGuardWrite.get("maxChargeCurrent").getAsInt());
+
+            assertTrue(!sut.prepareTakeoverGuard());
+
+        } finally {
+            test.deactivate();
+
+            java.nio.file.Files.deleteIfExists(recoveryFile);
+            java.nio.file.Files.deleteIfExists(directory);
+        }
+    }
+
+    @Test
+    void testLocalControlPreparationRequiresFreshZeroCurrent()
+            throws Exception {
+
+        final var clock = createDummyClock();
+
+        final var http = DummyBridgeHttpBundle.of(
+                DummyBridgeHttpFactory.dummyBridgeHttpExecutor(
+                        clock, false));
+
+        final var zaptec = new SimulatedZaptec();
+
+        // Simulate a current limit left behind by Tibber.
+        zaptec.installation = INSTALLATION
+                .replace("\"AvailableCurrent\": 0",
+                        "\"AvailableCurrent\": 16")
+                .replace("\"AvailableCurrentPhase1\": 0",
+                        "\"AvailableCurrentPhase1\": 16")
+                .replace("\"AvailableCurrentPhase2\": 0",
+                        "\"AvailableCurrentPhase2\": 16")
+                .replace("\"AvailableCurrentPhase3\": 0",
+                        "\"AvailableCurrentPhase3\": 16");
+
+        final var previousInstallation = zaptec.installation;
+
+        zaptec.register(http);
+
+        final var sut = new EvseChargePointZaptecImpl();
+
+        final var test = new ComponentTest(sut)
+                .addReference("componentManager",
+                        new DummyComponentManager(clock))
+                .addReference("httpBridgeFactory", http.factory())
+                .activate(MyConfig.create()
+                        .setId("evseChargePoint0")
+                        .setUsername("test-user")
+                        .setPassword("test-password")
+                        .setChargerId("test-charger")
+                        .setInstallationId("test-installation")
+                        .setReadOnly(false)
+                        .setStartWithExternalControl(true)
+                        .setPhaseSwitchEnabled(true)
+                        .setMaxCurrent(16)
+                        .build());
+
+        final Runnable poll = () -> {
+            sut.handleEvent(new Event(
+                    EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                    java.util.Map.of()));
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+        };
+
+        try {
+            clock.leap(301, ChronoUnit.SECONDS);
+            poll.run();
+            test.next(new TestCase());
+
+            sut.setControlSuspended(true);
+
+            assertTrue(sut.isRestCommunicationHealthy());
+            assertTrue(sut.isControlQuiescent());
+
+            // Initiate local preparation.
+            assertTrue(!sut.prepareLocalControl());
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            assertEquals(1, zaptec.writes.size());
+
+            final var stopWrite = com.google.gson.JsonParser
+                    .parseString(zaptec.writes.getLast())
+                    .getAsJsonObject();
+
+            assertEquals(0,
+                    stopWrite.get("availableCurrent").getAsInt());
+
+            // Local preparation must not change the phase mode.
+            assertTrue(!stopWrite.has(
+                    "threeToOnePhaseSwitchCurrent"));
+
+            // HTTP acknowledgement is insufficient.
+            assertTrue(!sut.prepareLocalControl());
+
+            // A fresh poll still reports the old 16 A limit.
+            clock.leap(10, ChronoUnit.SECONDS);
+            poll.run();
+            test.next(new TestCase());
+
+            assertTrue(!sut.prepareLocalControl());
+            assertEquals(1, zaptec.writes.size());
+
+            // A partial zero-current confirmation is insufficient.
+            zaptec.installation = INSTALLATION.replace(
+                    "\"AvailableCurrentPhase3\": 0",
+                    "\"AvailableCurrentPhase3\": 16");
+
+            clock.leap(10, ChronoUnit.SECONDS);
+            poll.run();
+            test.next(new TestCase());
+
+            assertTrue(!sut.prepareLocalControl());
+
+            // All phases now confirm zero current.
+            zaptec.installation = INSTALLATION;
+
+            clock.leap(10, ChronoUnit.SECONDS);
+            poll.run();
+            test.next(new TestCase());
+
+            assertTrue(sut.prepareLocalControl());
+            assertEquals(1, zaptec.writes.size());
+
+            // Cancel preparation. The old confirmation
+            // must not authorize a subsequent takeover.
+            sut.cancelLocalControlPreparation();
+
+            assertTrue(!sut.prepareLocalControl());
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            assertEquals(2, zaptec.writes.size());
+
+            // The cached zero-current observation is stale
+            // relative to the second preparation command.
+            assertTrue(!sut.prepareLocalControl());
+
+            zaptec.installation = previousInstallation;
+
+            clock.leap(10, ChronoUnit.SECONDS);
+            poll.run();
+            test.next(new TestCase());
+
+            assertTrue(!sut.prepareLocalControl());
+
+            zaptec.installation = INSTALLATION;
+
+            clock.leap(10, ChronoUnit.SECONDS);
+            poll.run();
+            test.next(new TestCase());
+
+            assertTrue(sut.prepareLocalControl());
+
+        } finally {
+            sut.cancelLocalControlPreparation();
+            test.deactivate();
         }
     }
 
@@ -627,6 +1625,144 @@ class EvseChargePointZaptecImplTest {
             assertEquals(2, zaptec.writes.size());
 
         } finally {
+            test.deactivate();
+        }
+    }
+
+    @Test
+    void testLocalControlPreparationCancelledDuringPendingWrite() throws Exception {
+        final var clock = createDummyClock();
+
+        final var http = DummyBridgeHttpBundle.of(
+                DummyBridgeHttpFactory.dummyBridgeHttpExecutor(
+                        clock, false));
+
+        final var zaptec = new SimulatedZaptec();
+        zaptec.register(http);
+
+        final var sut = new EvseChargePointZaptecImpl();
+
+        final var test = new ComponentTest(sut)
+                .addReference("componentManager",
+                        new DummyComponentManager(clock))
+                .addReference("httpBridgeFactory", http.factory())
+                .activate(MyConfig.create()
+                        .setId("evseChargePoint0")
+                        .setUsername("test-user")
+                        .setPassword("test-password")
+                        .setChargerId("test-charger")
+                        .setInstallationId("test-installation")
+                        .setReadOnly(false)
+                        .setStartWithExternalControl(true)
+                        .setPhaseSwitchEnabled(true)
+                        .setMaxCurrent(16)
+                        .build());
+
+        try {
+            clock.leap(301, ChronoUnit.SECONDS);
+
+            sut.handleEvent(new Event(
+                    EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                    java.util.Map.of()));
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            test.next(new TestCase());
+
+            sut.setControlSuspended(true);
+
+            assertTrue(sut.isRestCommunicationHealthy());
+            assertTrue(sut.isControlQuiescent());
+
+            // Start local preparation without completing HTTP.
+            assertTrue(!sut.prepareLocalControl());
+            assertTrue(!sut.isControlQuiescent());
+
+            // Tibber retains ownership. Cancel the preparation
+            // while its zero-current request is still in flight.
+            sut.cancelLocalControlPreparation();
+
+            assertTrue(!sut.isControlQuiescent());
+
+            // Complete the obsolete asynchronous request.
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            assertEquals(1, zaptec.writes.size());
+            assertTrue(sut.isControlQuiescent());
+
+            // Even a fresh zero-current observation must not
+            // authorize a cancelled takeover.
+            clock.leap(10, ChronoUnit.SECONDS);
+
+            sut.handleEvent(new Event(
+                    EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                    java.util.Map.of()));
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            test.next(new TestCase());
+
+            // Normal local writes remain prohibited.
+            for (int amps : new int[] {16, 0}) {
+                sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
+                        .from(sut.getChargePointAbilities())
+                        .setApplySetPointInAmpere(amps)
+                        .build());
+
+                for (int i = 0; i < 10; i++) {
+                    http.runTasksImmediately();
+                }
+
+                assertEquals(1, zaptec.writes.size());
+            }
+
+            // A new takeover must issue its own zero-current
+            // request, regardless of the previous response.
+            assertTrue(!sut.prepareLocalControl());
+            assertTrue(!sut.isControlQuiescent());
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            assertEquals(2, zaptec.writes.size());
+            assertTrue(sut.isControlQuiescent());
+
+            final var secondWrite = com.google.gson.JsonParser
+                    .parseString(zaptec.writes.getLast())
+                    .getAsJsonObject();
+
+            assertEquals(0,
+                    secondWrite.get("availableCurrent").getAsInt());
+
+            // HTTP acknowledgement alone is insufficient.
+            assertTrue(!sut.prepareLocalControl());
+
+            // Only a new installation poll may complete
+            // the new preparation.
+            clock.leap(10, ChronoUnit.SECONDS);
+
+            sut.handleEvent(new Event(
+                    EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                    java.util.Map.of()));
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            test.next(new TestCase());
+
+            assertTrue(sut.prepareLocalControl());
+            assertEquals(2, zaptec.writes.size());
+
+        } finally {
+            sut.cancelLocalControlPreparation();
             test.deactivate();
         }
     }
@@ -1426,7 +2562,7 @@ class EvseChargePointZaptecImplTest {
 
             assertEquals(16, lastWrite.get("availableCurrent").getAsInt());
 
-            // The acceleration window must still enforce its write interval.
+            // Reductions bypass throttling after phase confirmation.
             final int writesAfterConfirmation = zaptec.writes.size();
 
             sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
@@ -1438,7 +2574,29 @@ class EvseChargePointZaptecImplTest {
                 http.runTasksImmediately();
             }
 
-            assertEquals(writesAfterConfirmation, zaptec.writes.size());
+            assertEquals(writesAfterConfirmation + 1, zaptec.writes.size());
+
+            final var reduction = com.google.gson.JsonParser
+                    .parseString(zaptec.writes.getLast())
+                    .getAsJsonObject();
+
+            assertEquals(10, reduction.get("availableCurrent").getAsInt());
+
+            // Identical requests and increases must still respect
+            // the accelerated write interval.
+            for (int amps : new int[] {10, 16}) {
+                sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
+                        .from(sut.getChargePointAbilities())
+                        .setApplySetPointInAmpere(amps)
+                        .build());
+
+                for (int i = 0; i < 10; i++) {
+                    http.runTasksImmediately();
+                }
+
+                assertEquals(writesAfterConfirmation + 1,
+                        zaptec.writes.size());
+            }
 
 
         } finally {
@@ -2529,6 +3687,175 @@ class EvseChargePointZaptecImplTest {
     }
 
     @Test
+    void testPriorityCurrentReduction() throws Exception {
+        final var clock = createDummyClock();
+
+        final var http = DummyBridgeHttpBundle.of(
+                DummyBridgeHttpFactory.dummyBridgeHttpExecutor(
+                        clock, false));
+
+        final var zaptec = new SimulatedZaptec();
+        zaptec.register(http);
+
+        final var sut = new EvseChargePointZaptecImpl();
+
+        final var test = new ComponentTest(sut)
+                .addReference("componentManager",
+                        new DummyComponentManager(clock))
+                .addReference("httpBridgeFactory", http.factory())
+                .activate(MyConfig.create()
+                        .setId("evseChargePoint0")
+                        .setUsername("test-user")
+                        .setPassword("test-password")
+                        .setChargerId("test-charger")
+                        .setInstallationId("test-installation")
+                        .setReadOnly(false)
+                        .setStartWithExternalControl(false)
+                        .setPhaseSwitchEnabled(true)
+                        .setMaxCurrent(16)
+                        .build());
+
+        try {
+            clock.leap(301, ChronoUnit.SECONDS);
+
+            sut.handleEvent(new Event(
+                    EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                    java.util.Map.of()));
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+
+            test.next(new TestCase());
+
+
+            final java.util.function.IntConsumer applyCurrent = amps -> {
+                sut.apply(io.openems.edge.evse.api.chargepoint.Profile.ChargePointActions
+                        .from(sut.getChargePointAbilities())
+                        .setApplySetPointInAmpere(amps)
+                        .build());
+
+                for (int i = 0; i < 10; i++) {
+                    http.runTasksImmediately();
+                }
+            };
+
+            final java.util.function.IntConsumer advance = seconds -> {
+                clock.leap(seconds, ChronoUnit.SECONDS);
+
+                sut.handleEvent(new Event(
+                        EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                        java.util.Map.of()));
+
+                for (int i = 0; i < 10; i++) {
+                    http.runTasksImmediately();
+                }
+            };
+
+
+            // Start charging at 16 A.
+            applyCurrent.accept(16);
+            assertEquals(1, zaptec.writes.size());
+
+            // Simulate the installation confirming 16 A.
+            zaptec.installation = INSTALLATION
+                    .replace("\"AvailableCurrent\": 0",
+                            "\"AvailableCurrent\": 16")
+                    .replace("\"AvailableCurrentPhase1\": 0",
+                            "\"AvailableCurrentPhase1\": 16")
+                    .replace("\"AvailableCurrentPhase2\": 0",
+                            "\"AvailableCurrentPhase2\": 16")
+                    .replace("\"AvailableCurrentPhase3\": 0",
+                            "\"AvailableCurrentPhase3\": 16");
+
+            advance.accept(10);
+            test.next(new TestCase());
+
+            // Reduce immediately, well before the 120 s interval.
+            applyCurrent.accept(6);
+            assertEquals(2, zaptec.writes.size());
+
+            final var reduction = com.google.gson.JsonParser
+                    .parseString(zaptec.writes.getLast())
+                    .getAsJsonObject();
+
+            assertEquals(6,
+                    reduction.get("availableCurrent").getAsInt());
+
+            // The old REST observation still reports 16 A.
+            // Do not repeatedly submit the accepted reduction.
+            applyCurrent.accept(6);
+            assertEquals(2, zaptec.writes.size());
+
+            // Increasing again must respect normal throttling.
+            applyCurrent.accept(16);
+            assertEquals(2, zaptec.writes.size());
+
+            // Confirm the reduced installation limit.
+            zaptec.installation = INSTALLATION
+                    .replace("\"AvailableCurrent\": 0",
+                            "\"AvailableCurrent\": 6")
+                    .replace("\"AvailableCurrentPhase1\": 0",
+                            "\"AvailableCurrentPhase1\": 6")
+                    .replace("\"AvailableCurrentPhase2\": 0",
+                            "\"AvailableCurrentPhase2\": 6")
+                    .replace("\"AvailableCurrentPhase3\": 0",
+                            "\"AvailableCurrentPhase3\": 6");
+
+            advance.accept(10);
+            test.next(new TestCase());
+
+            applyCurrent.accept(6);
+            assertEquals(2, zaptec.writes.size());
+
+            advance.accept(109);
+            test.next(new TestCase());
+
+            applyCurrent.accept(16);
+            assertEquals(2, zaptec.writes.size());
+
+            // Exactly 120 seconds since the reduction.
+            advance.accept(1);
+            test.next(new TestCase());
+
+            applyCurrent.accept(16);
+            assertEquals(3, zaptec.writes.size());
+
+            // A failed priority reduction must respect retry backoff.
+            zaptec.failNextWrites = 1;
+
+            applyCurrent.accept(6);
+            assertEquals(4, zaptec.writes.size());
+
+            advance.accept(9);
+            test.next(new TestCase());
+
+            applyCurrent.accept(6);
+            assertEquals(4, zaptec.writes.size());
+
+            advance.accept(1);
+            test.next(new TestCase());
+
+            applyCurrent.accept(6);
+            assertEquals(5, zaptec.writes.size());
+
+            // Stop remains independent of normal throttling.
+            applyCurrent.accept(0);
+            assertEquals(6, zaptec.writes.size());
+
+            final var stop = com.google.gson.JsonParser
+                    .parseString(zaptec.writes.getLast())
+                    .getAsJsonObject();
+
+            assertEquals(0,
+                    stop.get("availableCurrent").getAsInt());
+
+        } finally {
+            test.deactivate();
+        }
+    }
+
+    @Test
     void testRestartAfterConfirmedZero() throws Exception {
         final var clock = createDummyClock();
 
@@ -2616,8 +3943,9 @@ class EvseChargePointZaptecImplTest {
 
             assertEquals(16, restart.get("availableCurrent").getAsInt());
 
+            // Current reductions bypass normal throttling.
             applyCurrent.accept(10);
-            assertEquals(2, zaptec.writes.size());
+            assertEquals(3, zaptec.writes.size());
 
         } finally {
             test.deactivate();
@@ -2763,9 +4091,13 @@ class EvseChargePointZaptecImplTest {
 
             assertEquals(16, restart.get("availableCurrent").getAsInt());
 
-            // Subsequent updates are throttled normally again.
+            // Reductions bypass normal throttling after restart.
             applyCurrent.accept(10);
-            assertEquals(9, zaptec.writes.size());
+            assertEquals(10, zaptec.writes.size());
+
+            // Subsequent increases remain throttled.
+            applyCurrent.accept(16);
+            assertEquals(10, zaptec.writes.size());
 
         } finally {
             test.deactivate();

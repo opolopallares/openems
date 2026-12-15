@@ -24,6 +24,12 @@ public class MyConfig extends AbstractComponentConfig implements Config {
         private int phaseSwitchAbortTimeoutSeconds = 600;
         private int httpTimeoutSeconds = 15;
         private int maxCurrent = 16;
+        private String takeoverStateDirectory =
+                java.nio.file.Path.of(
+                        System.getProperty("java.io.tmpdir"),
+                        "openems-zaptec-test-"
+                                + java.util.UUID.randomUUID())
+                        .toString();
 
         public Builder setId(String id) {
             this.id = id;
@@ -112,6 +118,11 @@ public class MyConfig extends AbstractComponentConfig implements Config {
 
         public Builder setMaxCurrent(int maxCurrent) {
             this.maxCurrent = maxCurrent;
+            return this;
+        }
+
+        public Builder setTakeoverStateDirectory(String directory) {
+            this.takeoverStateDirectory = directory;
             return this;
         }
 
@@ -214,5 +225,10 @@ public class MyConfig extends AbstractComponentConfig implements Config {
     @Override
     public int maxCurrent() {
         return this.builder.maxCurrent;
+    }
+
+    @Override
+    public String takeoverStateDirectory() {
+        return this.builder.takeoverStateDirectory;
     }
 }

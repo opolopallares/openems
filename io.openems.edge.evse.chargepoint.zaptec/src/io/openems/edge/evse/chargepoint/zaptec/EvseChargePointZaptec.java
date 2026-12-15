@@ -23,6 +23,20 @@ public interface EvseChargePointZaptec extends EvseChargePoint {
 
     void cancelExternalControlPreparation();
 
+    boolean prepareTakeoverGuard();
+
+    boolean isTakeoverRecoveryPending();
+
+    boolean completeTakeoverGuard();
+
+    boolean recoverTakeoverGuard(boolean externalOwnerActive);
+
+    void resetTakeoverGuard();
+
+    boolean prepareLocalControl();
+
+    void cancelLocalControlPreparation();
+
 
     public enum ChannelId implements io.openems.edge.common.channel.ChannelId {
 

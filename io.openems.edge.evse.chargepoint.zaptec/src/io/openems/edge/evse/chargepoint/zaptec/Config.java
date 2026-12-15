@@ -67,4 +67,10 @@ public @interface Config {
 
     @AttributeDefinition(name = "Maximum charging current [A]")
     int maxCurrent() default 16;
+
+    @AttributeDefinition(
+        name = "Takeover state directory",
+        description = "Persistent storage for charger current limit recovery"
+    )
+    String takeoverStateDirectory() default "/var/lib/openems/zaptec-takeover";
 }

@@ -51,6 +51,8 @@ class ControllerEvseHandoverImplTest {
         when(zaptec.isEnabled()).thenReturn(true);
         when(zaptec.isRestCommunicationHealthy()).thenReturn(true);
         when(zaptec.isControlQuiescent()).thenReturn(true);
+        when(zaptec.prepareTakeoverGuard()).thenReturn(true);
+        when(zaptec.completeTakeoverGuard()).thenReturn(true);
         when(zaptec.getActivePower().get()).thenReturn(0);
 
         when(tibber.isEnabled()).thenReturn(true);
@@ -197,6 +199,8 @@ class ControllerEvseHandoverImplTest {
         when(zaptec.isEnabled()).thenReturn(true);
         when(zaptec.isRestCommunicationHealthy()).thenReturn(true);
         when(zaptec.isControlQuiescent()).thenReturn(true);
+        when(zaptec.prepareTakeoverGuard()).thenReturn(true);
+        when(zaptec.completeTakeoverGuard()).thenReturn(true);
         when(zaptec.getActivePower().get()).thenReturn(0);
 
         when(tibber.isEnabled()).thenReturn(true);
@@ -326,6 +330,8 @@ class ControllerEvseHandoverImplTest {
         when(zaptec.isEnabled()).thenReturn(true);
         when(zaptec.isRestCommunicationHealthy()).thenReturn(true);
         when(zaptec.isControlQuiescent()).thenReturn(true);
+        when(zaptec.prepareTakeoverGuard()).thenReturn(true);
+        when(zaptec.completeTakeoverGuard()).thenReturn(true);
         when(zaptec.getActivePower().get()).thenReturn(0);
 
         when(tibber.isEnabled()).thenReturn(true);
@@ -650,6 +656,262 @@ class ControllerEvseHandoverImplTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "on, SURPLUS",
+            "off, SURPLUS",
+            "suspended, SURPLUS",
+            "on, FORCE",
+            "off, FORCE",
+            "suspended, FORCE",
+            "on, MINIMUM",
+            "off, MINIMUM",
+            "suspended, MINIMUM",
+            "on, ZERO",
+            "off, ZERO",
+            "suspended, ZERO"
+    })
+    void testPersistentZaptecRecoveryPriority(
+            String externalStatus, Mode evseMode) throws Exception {
+        var clock = createDummyClock();
+        var time = new AtomicLong(1000);
+
+        var sut = new ControllerEvseHandoverImpl();
+        sut.setMonotonicMillis(time::get);
+
+        var zaptec = mock(EvseChargePointZaptec.class, RETURNS_DEEP_STUBS);
+        var tibber = mock(TibberSmartCharging.class, RETURNS_DEEP_STUBS);
+        var ess = mock(ManagedSymmetricEss.class, RETURNS_DEEP_STUBS);
+        var manager = mock(ComponentManager.class);
+
+        when(manager.getClock()).thenReturn(clock);
+
+        when(zaptec.isEnabled()).thenReturn(true);
+        when(zaptec.isRestCommunicationHealthy()).thenReturn(true);
+        when(zaptec.isControlQuiescent()).thenReturn(true);
+        when(zaptec.prepareTakeoverGuard()).thenReturn(true);
+        when(zaptec.completeTakeoverGuard()).thenReturn(true);
+        when(zaptec.isTakeoverRecoveryPending()).thenReturn(true);
+        when(zaptec.recoverTakeoverGuard(true)).thenReturn(false);
+        when(zaptec.recoverTakeoverGuard(false)).thenReturn(false);
+
+        when(zaptec.getActivePower().get()).thenReturn(0);
+
+        when(tibber.isEnabled()).thenReturn(true);
+        when(tibber.getOwnershipIdentity()).thenReturn("7da496c2ec93a39aeb3b063489dad141c2d32d40d87e0acd8174e2f32cfdb020");
+        updateTibberSnapshot(tibber, externalStatus, false);
+
+        when(ess.isEnabled()).thenReturn(true);
+        when(ess.getActivePower().get()).thenReturn(0);
+
+        var cpAbilities = ChargePointAbilities.create()
+                .setApplySetPoint(new ApplySetPoint.Ability.MilliAmpere(
+                        THREE_PHASE, 6000, 16000))
+                .setIsReadyForCharging(true)
+                .setIsEvConnected(true)
+                .build();
+
+        var evAbilities = ElectricVehicleAbilities.create()
+                .setCapacity(64000)
+                .setSinglePhaseLimitInMilliAmpere(6000, 32000)
+                .setThreePhaseLimitInMilliAmpere(6000, 16000)
+                .build();
+
+        var combined = CombinedAbilities.createFrom(
+                cpAbilities, evAbilities).build();
+
+        var evse = new DummyControllerEvseSingle("ctrlEvseSingle0")
+                .withParams(new Params(
+                        "ctrlEvseSingle0",
+                        "evseChargePointZaptec0",
+                        evseMode,
+                        0,
+                        ChargeSession.create(clock),
+                        null,
+                        new History(),
+                        EvseSingleState.CHARGING,
+                        PhaseSwitching.DISABLE,
+                        combined,
+                        null));
+
+        when(manager.getComponent("evseChargePointZaptec0"))
+                .thenReturn(zaptec);
+        when(manager.getComponent("tibberSmartCharging0"))
+                .thenReturn(tibber);
+        when(manager.getComponent("ctrlEvseSingle0"))
+                .thenReturn(evse);
+        when(manager.getComponent("batteryInverter0"))
+                .thenReturn(ess);
+
+        var config = MyConfig.create()
+                .setEnabled(true)
+                .setMode(OwnershipMode.HYBRID)
+                .setStateDirectory(stateDirectory.toString())
+                .build();
+
+        var test = new ComponentTest(sut)
+                .addReference("componentManager", manager)
+                .addReference("sum", new DummySum().withGridActivePower(-5000))
+                .activate(config);
+
+
+        var store = new TibberOwnershipStore(
+                stateDirectory.toString(),
+                config.id(),
+                tibber.getOwnershipIdentity());
+
+        var disable = new java.util.concurrent.CompletableFuture<
+                TibberSmartCharging.DisableResult>();
+
+        var restore = new java.util.concurrent.CompletableFuture<Void>();
+
+        when(tibber.disableForHandover()).thenReturn(disable);
+        when(tibber.setSmartChargingEnabled(true)).thenReturn(restore);
+
+
+        final boolean externalOwnerActive =
+                "on".equals(externalStatus);
+
+        try {
+            // Simulate startup with persistent Zaptec recovery.
+            sut.run();
+
+            assertEquals(true,
+                    sut.channel(ControllerEvseHandover.ChannelId.ESS_DISCHARGE_BLOCKED)
+                            .getNextValue().get());
+
+            verify(tibber, never()).disableForHandover();
+            verify(zaptec, never()).prepareTakeoverGuard();
+            verify(zaptec, never()).completeTakeoverGuard();
+            verify(zaptec, never()).setExternalControlActive(false);
+            verify(zaptec, never()).setControlSuspended(false);
+
+            // REST recovery delay has not yet elapsed.
+            time.addAndGet(299_000);
+            sut.run();
+
+            verify(tibber, never()).disableForHandover();
+            verify(zaptec, never()).prepareTakeoverGuard();
+            verify(zaptec, never()).completeTakeoverGuard();
+
+            clearInvocations(zaptec, tibber, ess);
+
+            // REST communication is now available for recovery.
+            time.addAndGet(1000);
+            updateTibberSnapshot(tibber, externalStatus, false);
+            sut.run();
+
+            assertEquals("RETURN",
+                    sut.channel(ControllerEvseHandover.ChannelId.HANDOVER_STATE)
+                            .getNextValue().get());
+
+            assertEquals(true,
+                    sut.channel(ControllerEvseHandover.ChannelId.ESS_DISCHARGE_BLOCKED)
+                            .getNextValue().get());
+
+            // Recovery must use the actual external owner status.
+            verify(zaptec).recoverTakeoverGuard(externalOwnerActive);
+            verify(zaptec, never())
+                    .recoverTakeoverGuard(!externalOwnerActive);
+
+            verify(zaptec, never()).prepareTakeoverGuard();
+            verify(zaptec, never()).completeTakeoverGuard();
+            verify(tibber, never()).disableForHandover();
+            verify(tibber, never()).setSmartChargingEnabled(true);
+
+            verify(zaptec, never()).setExternalControlActive(false);
+            verify(zaptec, never()).setControlSuspended(false);
+
+            // ESS protection must precede recovery writes.
+            var recoveryOrder = inOrder(ess, zaptec);
+
+            recoveryOrder.verify(ess).addPowerConstraintAndValidate(
+                    "EVSE Handover: max discharge",
+                    SingleOrAllPhase.ALL,
+                    Pwr.ACTIVE,
+                    Relationship.LESS_OR_EQUALS,
+                    0);
+
+            recoveryOrder.verify(zaptec)
+                    .recoverTakeoverGuard(externalOwnerActive);
+
+            verify(ess, times(1)).addPowerConstraintAndValidate(
+                    "EVSE Handover: max discharge",
+                    SingleOrAllPhase.ALL,
+                    Pwr.ACTIVE,
+                    Relationship.LESS_OR_EQUALS,
+                    0);
+
+            // Recovery remains pending across multiple cycles.
+            clearInvocations(zaptec, tibber, ess);
+
+            for (int i = 0; i < 3; i++) {
+                time.addAndGet(1000);
+                updateTibberSnapshot(tibber, externalStatus, false);
+                sut.run();
+
+                assertEquals(true,
+                        sut.channel(ControllerEvseHandover.ChannelId.ESS_DISCHARGE_BLOCKED)
+                                .getNextValue().get());
+            }
+
+            verify(zaptec, times(3))
+                    .recoverTakeoverGuard(externalOwnerActive);
+
+            verify(zaptec, never()).prepareTakeoverGuard();
+            verify(zaptec, never()).completeTakeoverGuard();
+            verify(tibber, never()).disableForHandover();
+
+            verify(zaptec, never()).setExternalControlActive(false);
+            verify(zaptec, never()).setControlSuspended(false);
+
+            // Simulate successful restoration and persistent cleanup.
+            when(zaptec.recoverTakeoverGuard(externalOwnerActive))
+                    .thenAnswer(invocation -> {
+                        when(zaptec.isTakeoverRecoveryPending())
+                                .thenReturn(false);
+                        return true;
+                    });
+
+            clearInvocations(zaptec, tibber, ess);
+
+            time.addAndGet(1000);
+            updateTibberSnapshot(tibber, externalStatus, false);
+            sut.run();
+
+            verify(zaptec).recoverTakeoverGuard(externalOwnerActive);
+            verify(zaptec).resetTakeoverGuard();
+
+            // Do not start a new takeover in the completion cycle.
+            verify(zaptec, never()).prepareTakeoverGuard();
+            verify(zaptec, never()).completeTakeoverGuard();
+            verify(tibber, never()).disableForHandover();
+
+            verify(zaptec, never()).setExternalControlActive(false);
+            verify(zaptec, never()).setControlSuspended(false);
+
+            assertEquals(TibberOwnershipStore.State.NONE, store.load());
+
+            // A new takeover must not bypass the retry cooldown.
+            clearInvocations(zaptec, tibber, ess);
+
+            time.addAndGet(1000);
+            updateTibberSnapshot(tibber, externalStatus, false);
+            sut.run();
+
+            verify(zaptec, never()).recoverTakeoverGuard(true);
+            verify(zaptec, never()).recoverTakeoverGuard(false);
+            verify(zaptec, never()).prepareTakeoverGuard();
+            verify(tibber, never()).disableForHandover();
+
+            verify(zaptec, never()).setExternalControlActive(false);
+            verify(zaptec, never()).setControlSuspended(false);
+
+        } finally {
+            test.deactivate();
+        }
+    }
+
     @Test
     void testRestFailoverWithTibberRestoration() throws Exception {
         var clock = createDummyClock();
@@ -668,6 +930,8 @@ class ControllerEvseHandoverImplTest {
         when(zaptec.isEnabled()).thenReturn(true);
         when(zaptec.isRestCommunicationHealthy()).thenReturn(true);
         when(zaptec.isControlQuiescent()).thenReturn(true);
+        when(zaptec.prepareTakeoverGuard()).thenReturn(true);
+        when(zaptec.completeTakeoverGuard()).thenReturn(true);
         when(zaptec.getActivePower().get()).thenReturn(0);
 
         when(tibber.isEnabled()).thenReturn(true);
@@ -751,11 +1015,61 @@ class ControllerEvseHandoverImplTest {
 
             verify(tibber, never()).disableForHandover();
 
-            // Recovery complete: request Tibber disable.
+            // REST recovery complete, but charger guard
+            // has not yet been confirmed.
+            when(zaptec.prepareTakeoverGuard()).thenReturn(false);
+            when(zaptec.completeTakeoverGuard()).thenReturn(false);
+
+            clearInvocations(zaptec, tibber, ess);
+
             time.addAndGet(1000);
             sut.run();
 
-            verify(tibber).disableForHandover();
+            verify(tibber, never()).disableForHandover();
+            verify(zaptec, never()).completeTakeoverGuard();
+            verify(zaptec, never()).setExternalControlActive(false);
+            verify(zaptec, never()).setControlSuspended(false);
+
+            assertEquals("TAKEOVER",
+                    sut.channel(ControllerEvseHandover.ChannelId.HANDOVER_STATE)
+                            .getNextValue().get());
+
+            assertEquals(TibberOwnershipStore.State.NONE, store.load());
+
+            assertEquals(true,
+                    sut.channel(ControllerEvseHandover.ChannelId.ESS_DISCHARGE_BLOCKED)
+                            .getNextValue().get());
+
+            // ESS must be protected before the first guard write.
+            var guardOrder = inOrder(ess, zaptec);
+            guardOrder.verify(ess).addPowerConstraintAndValidate(
+                    "EVSE Handover: max discharge",
+                    SingleOrAllPhase.ALL,
+                    Pwr.ACTIVE,
+                    Relationship.LESS_OR_EQUALS,
+                    0);
+            guardOrder.verify(zaptec).prepareTakeoverGuard();
+
+            // Simulate persisted and confirmed charger guard.
+            when(zaptec.isTakeoverRecoveryPending()).thenReturn(true);
+            when(zaptec.prepareTakeoverGuard()).thenReturn(true);
+
+            clearInvocations(zaptec, tibber, ess);
+
+            time.addAndGet(1000);
+            sut.run();
+
+            var disableOrder = inOrder(ess, zaptec, tibber);
+            disableOrder.verify(ess).addPowerConstraintAndValidate(
+                    "EVSE Handover: max discharge",
+                    SingleOrAllPhase.ALL,
+                    Pwr.ACTIVE,
+                    Relationship.LESS_OR_EQUALS,
+                    0);
+            disableOrder.verify(zaptec).prepareTakeoverGuard();
+            disableOrder.verify(tibber).disableForHandover();
+
+            verify(tibber, times(1)).disableForHandover();
             assertEquals(TibberOwnershipStore.State.DISABLING, store.load());
 
             verify(zaptec, never()).setExternalControlActive(false);
@@ -793,10 +1107,66 @@ class ControllerEvseHandoverImplTest {
             verify(tibber, never()).disableForHandover();
             verify(tibber, never()).setSmartChargingEnabled(true);
 
-            // Tibber confirms disabled status.
+            // Tibber is passive, but Zaptec has not yet
+            // completed installation zeroing and charger restoration.
+            when(zaptec.completeTakeoverGuard()).thenReturn(false);
             updateTibberSnapshot(tibber, "off", false);
 
+            clearInvocations(zaptec, tibber, ess);
+
             time.addAndGet(2000);
+            sut.run();
+
+            assertEquals("TAKEOVER",
+                    sut.channel(ControllerEvseHandover.ChannelId.HANDOVER_STATE)
+                            .getNextValue().get());
+
+            assertEquals("NONE",
+                    sut.channel(ControllerEvseHandover.ChannelId.ACTIVE_OWNER)
+                            .getNextValue().get());
+
+            assertEquals(true,
+                    sut.channel(ControllerEvseHandover.ChannelId.ESS_DISCHARGE_BLOCKED)
+                            .getNextValue().get());
+
+            verify(zaptec, never()).setExternalControlActive(false);
+            verify(zaptec, never()).setControlSuspended(false);
+
+            // ESS constraint must precede guard completion.
+            var order = inOrder(ess, zaptec);
+            order.verify(ess).addPowerConstraintAndValidate(
+                    "EVSE Handover: max discharge",
+                    SingleOrAllPhase.ALL,
+                    Pwr.ACTIVE,
+                    Relationship.LESS_OR_EQUALS,
+                    0);
+            order.verify(zaptec).completeTakeoverGuard();
+
+            // Exactly one ESS constraint per controller cycle.
+            verify(ess, times(1)).addPowerConstraintAndValidate(
+                    "EVSE Handover: max discharge",
+                    SingleOrAllPhase.ALL,
+                    Pwr.ACTIVE,
+                    Relationship.LESS_OR_EQUALS,
+                    0);
+
+            // Another cycle without confirmation.
+            time.addAndGet(1000);
+            sut.run();
+
+            assertEquals("TAKEOVER",
+                    sut.channel(ControllerEvseHandover.ChannelId.HANDOVER_STATE)
+                            .getNextValue().get());
+
+            verify(zaptec, never()).setExternalControlActive(false);
+            verify(zaptec, never()).setControlSuspended(false);
+
+            // Confirmed restoration and cleared persistent state
+            // permit local ownership.
+            when(zaptec.completeTakeoverGuard()).thenReturn(true);
+            when(zaptec.isTakeoverRecoveryPending()).thenReturn(false);
+
+            time.addAndGet(1000);
             sut.run();
 
             assertEquals("OPENEMS",
@@ -804,6 +1174,7 @@ class ControllerEvseHandoverImplTest {
                             .getNextValue().get());
 
             verify(zaptec, atLeastOnce()).setExternalControlActive(false);
+            verify(zaptec, atLeastOnce()).setControlSuspended(false);
 
             // REST communication fails.
             clearInvocations(zaptec, tibber, ess);
@@ -973,6 +1344,8 @@ class ControllerEvseHandoverImplTest {
         when(zaptec.isEnabled()).thenReturn(true);
         when(zaptec.isRestCommunicationHealthy()).thenReturn(true);
         when(zaptec.isControlQuiescent()).thenReturn(true);
+        when(zaptec.prepareTakeoverGuard()).thenReturn(true);
+        when(zaptec.completeTakeoverGuard()).thenReturn(true);
         when(zaptec.getActivePower().get()).thenReturn(0);
 
         when(tibber.isEnabled()).thenReturn(true);
@@ -1157,6 +1530,8 @@ class ControllerEvseHandoverImplTest {
         when(zaptec.isEnabled()).thenReturn(true);
         when(zaptec.isRestCommunicationHealthy()).thenReturn(true);
         when(zaptec.isControlQuiescent()).thenReturn(true);
+        when(zaptec.prepareTakeoverGuard()).thenReturn(true);
+        when(zaptec.completeTakeoverGuard()).thenReturn(true);
         when(zaptec.getActivePower().get()).thenReturn(0);
 
         when(tibber.isEnabled()).thenReturn(true);
@@ -1387,6 +1762,8 @@ class ControllerEvseHandoverImplTest {
         when(zaptec.isEnabled()).thenReturn(true);
         when(zaptec.isRestCommunicationHealthy()).thenReturn(true);
         when(zaptec.isControlQuiescent()).thenReturn(true);
+        when(zaptec.prepareTakeoverGuard()).thenReturn(true);
+        when(zaptec.completeTakeoverGuard()).thenReturn(true);
         when(zaptec.getActivePower().get()).thenReturn(0);
 
         when(tibber.isEnabled()).thenReturn(true);
@@ -1636,6 +2013,8 @@ class ControllerEvseHandoverImplTest {
         when(zaptec.isEnabled()).thenReturn(true);
         when(zaptec.isRestCommunicationHealthy()).thenReturn(true);
         when(zaptec.isControlQuiescent()).thenReturn(true);
+        when(zaptec.prepareTakeoverGuard()).thenReturn(true);
+        when(zaptec.completeTakeoverGuard()).thenReturn(true);
         when(zaptec.getActivePower().get()).thenReturn(0);
 
         when(tibber.isEnabled()).thenReturn(true);
@@ -1863,6 +2242,8 @@ class ControllerEvseHandoverImplTest {
         when(zaptec.isEnabled()).thenReturn(true);
         when(zaptec.isRestCommunicationHealthy()).thenReturn(true);
         when(zaptec.isControlQuiescent()).thenReturn(true);
+        when(zaptec.prepareTakeoverGuard()).thenReturn(true);
+        when(zaptec.completeTakeoverGuard()).thenReturn(true);
         when(zaptec.getActivePower().get()).thenReturn(0);
 
         when(tibber.isEnabled()).thenReturn(true);
@@ -2103,6 +2484,8 @@ class ControllerEvseHandoverImplTest {
         when(zaptec.isEnabled()).thenReturn(true);
         when(zaptec.isRestCommunicationHealthy()).thenReturn(true);
         when(zaptec.isControlQuiescent()).thenReturn(true);
+        when(zaptec.prepareTakeoverGuard()).thenReturn(true);
+        when(zaptec.completeTakeoverGuard()).thenReturn(true);
         when(zaptec.getActivePower().get()).thenReturn(0);
 
         when(tibber.isEnabled()).thenReturn(true);
@@ -2323,6 +2706,8 @@ class ControllerEvseHandoverImplTest {
         when(zaptec.isEnabled()).thenReturn(true);
         when(zaptec.isRestCommunicationHealthy()).thenReturn(true);
         when(zaptec.isControlQuiescent()).thenReturn(true);
+        when(zaptec.prepareTakeoverGuard()).thenReturn(true);
+        when(zaptec.completeTakeoverGuard()).thenReturn(true);
         when(zaptec.getActivePower().get()).thenReturn(0);
 
         when(tibber.isEnabled()).thenReturn(true);
@@ -2592,6 +2977,8 @@ class ControllerEvseHandoverImplTest {
         when(zaptec.isEnabled()).thenReturn(true);
         when(zaptec.isRestCommunicationHealthy()).thenReturn(true);
         when(zaptec.isControlQuiescent()).thenReturn(true);
+        when(zaptec.prepareTakeoverGuard()).thenReturn(true);
+        when(zaptec.completeTakeoverGuard()).thenReturn(true);
         when(zaptec.getActivePower().get()).thenReturn(0);
 
         when(tibber.isEnabled()).thenReturn(true);

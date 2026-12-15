@@ -54,6 +54,7 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
  private boolean blocked=false;
  private long pendingSince;
  private boolean pendingTimedOut;
+  private boolean takeoverRecoveryRequired;
 
     private TibberSmartCharging lastTibberInstance;
     private long lastTibberLifecycleEpoch;
@@ -138,6 +139,9 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
 
      if (!sameDependencies || this.configurationMismatch
              || this.config.enabled() != config.enabled()) {
+         if (this.zaptec != null) {
+             this.zaptec.cancelLocalControlPreparation();
+         }
          this.restFailoverMonitor = new RestFailoverMonitor();
          this.highSince = -1;
          this.lowSince = -1;
@@ -154,6 +158,7 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
 
      if (!sameDependencies || !config.enabled()) {
          if (this.zaptec != null) {
+             this.zaptec.cancelLocalControlPreparation();
              this.zaptec.setControlSuspended(true);
              this.zaptec.setExternalControlActive(true);
          }
@@ -170,6 +175,7 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
 
  @Override @Deactivate protected synchronized void deactivate() {
   if (this.zaptec!=null) {
+   this.zaptec.cancelLocalControlPreparation();
    this.zaptec.setControlSuspended(true);
    this.zaptec.setExternalControlActive(true);
   }
@@ -260,6 +266,7 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
   boolean scheduleDue=observeSchedule();
   long now=this.monotonicMillis.getAsLong();
   if(stateSince==0) stateSince=now;
+  boolean essConstraintApplied=false;
   try {
   zaptec=componentManager.getComponent(config.zaptec_id());
 
@@ -349,6 +356,7 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
                     || this.lastTibberLifecycleEpoch
                             != snapshot.lifecycleEpoch())) {
 
+            zaptec.cancelLocalControlPreparation();
             zaptec.setControlSuspended(true);
             zaptec.setExternalControlActive(true);
 
@@ -419,6 +427,35 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
    }
 
    if(pending!=null && elapsed(now,pendingSince)>=config.timeoutSeconds()*1000L) pendingTimedOut=true;
+
+   // A persistent guard outside an uninterrupted takeover
+   // must be recovered before another takeover can begin.
+   if(zaptec.isTakeoverRecoveryPending()
+       && (state!=State.TAKEOVER
+           || !wantLocal
+           || !valid
+           || !restLocalAllowed
+           || pendingTimedOut
+           || power==null
+           || elapsed(now,stateSince)>config.timeoutSeconds()*1000L)) {
+    this.takeoverRecoveryRequired=true;
+   }
+
+   // Local preparation is valid only for a confirmed,
+   // uninterrupted takeover with passive Tibber control.
+   if(!this.takeoverRecoveryRequired
+       && (state!=State.TAKEOVER
+       || !wantLocal
+       || !valid
+       || !restLocalAllowed
+       || !tibberPassive
+       || !freshFeedback
+       || pending!=null
+       || pendingTimedOut
+       || power==null
+       || (hybrid && base!=Mode.SURPLUS))) {
+    zaptec.cancelLocalControlPreparation();
+   }
     if(this.configurationMismatch) {
      zaptec.setControlSuspended(true);
      zaptec.setExternalControlActive(true);
@@ -427,12 +464,45 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
     } else if(pendingTimedOut) {
      zaptec.setExternalControlActive(true);
      transition(State.FAULT,now,"Outstanding Tibber command timed out; waiting for completion");
-    } else if(!valid || (hybrid&&base!=Mode.SURPLUS)) {
+    } else if(!valid
+        || (hybrid && base!=Mode.SURPLUS
+            && !this.takeoverRecoveryRequired)) {
      zaptec.setExternalControlActive(true);
      transition(State.FAULT,now,"Invalid feedback or Hybrid requires native SURPLUS");
-    } else if(state==State.OPENEMS
-          && healthy
-          && "on".equals(status)) {
+     } else if(this.takeoverRecoveryRequired) {
+      zaptec.setControlSuspended(true);
+      zaptec.setExternalControlActive(true);
+
+      ess.addPowerConstraintAndValidate(
+          "EVSE Handover: max discharge",
+          SingleOrAllPhase.ALL,
+          Pwr.ACTIVE,
+          Relationship.LESS_OR_EQUALS,
+          0);
+      essConstraintApplied=true;
+      blocked=true;
+      idleSince=-1;
+
+      transition(State.RETURN,now,"Recovering Zaptec charger limit");
+
+      if(pending!=null || now<retryAt || !freshFeedback
+          || !restLocalAllowed || !zaptec.isControlQuiescent()) {
+       reason="Waiting for safe Zaptec recovery";
+      } else if(!tibberPassive && !"on".equals(status)) {
+       reason="Waiting for known Tibber ownership";
+      } else if(zaptec.recoverTakeoverGuard("on".equals(status))) {
+       zaptec.resetTakeoverGuard();
+       this.takeoverRecoveryRequired=false;
+       highSince=-1;
+       lowSince=-1;
+       retryAt=now+15000;
+       reason="Zaptec recovery completed; reconciling ownership";
+      } else {
+       reason="Waiting for charger limit restoration";
+      }
+     } else if(state==State.OPENEMS
+           && healthy
+           && "on".equals(status)) {
        // External Tibber activation takes precedence over REST suspension.
        zaptec.setControlSuspended(true);
        zaptec.setExternalControlActive(true);
@@ -525,20 +595,49 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
 
        if((state==State.TAKEOVER||state==State.RETURN)
            && elapsed(now,stateSince)>config.timeoutSeconds()*1000L) {
+        zaptec.cancelLocalControlPreparation();
+        if(zaptec.isTakeoverRecoveryPending()) {
+         this.takeoverRecoveryRequired=true;
+        }
         transition(State.FAULT,now,"Handover timeout");
         retryAt=now+15000;
        } else if(zaptec.isControlQuiescent()) {
-        if(wantLocal) {
-         if(tibberPassive) {
-          transition(State.OPENEMS,now,"Tibber passive confirmed: "+status);
-         } else {
-          saveOwnership(TibberOwnershipStore.State.DISABLING);
-          disableConfirmed=false;
-          pendingSince=now;
-          armSnapshotBarrier(tibber);
-                        pendingDisable=tibber.disableForHandover();
-          pending=pendingDisable;
-         }
+         if(wantLocal) {
+          // Protect the ESS before any takeover write.
+          ess.addPowerConstraintAndValidate(
+              "EVSE Handover: max discharge",
+              SingleOrAllPhase.ALL,
+              Pwr.ACTIVE,
+              Relationship.LESS_OR_EQUALS,
+              0);
+          essConstraintApplied=true;
+          blocked=true;
+          idleSince=-1;
+
+          if(tibberPassive) {
+           if(zaptec.completeTakeoverGuard()) {
+            transition(State.OPENEMS,now,
+                "Tibber passive and Zaptec takeover completed: "+status);
+           } else if(!zaptec.isTakeoverRecoveryPending()) {
+            zaptec.prepareTakeoverGuard();
+            reason="Preparing charger current guard";
+           } else if(zaptec.prepareTakeoverGuard()) {
+            reason="Charger guard confirmed; preparing local control";
+           } else {
+            reason="Waiting for Zaptec takeover completion";
+           }
+          } else if(zaptec.prepareTakeoverGuard()) {
+           // Never disable Tibber before the charger-level
+           // zero-current guard has been confirmed.
+           saveOwnership(TibberOwnershipStore.State.DISABLING);
+           disableConfirmed=false;
+           pendingSince=now;
+           armSnapshotBarrier(tibber);
+           pendingDisable=tibber.disableForHandover();
+           pending=pendingDisable;
+          } else {
+           reason="Waiting for charger zero-current guard";
+          }
         } else if(!"off".equals(status)) {
          transition(State.TIBBER,now,"Respect external Tibber state");
         } else if(ownershipState==TibberOwnershipStore.State.DISABLED_BY_OPENEMS
@@ -554,8 +653,14 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
       }
      }
     }
+   if(state!=State.TAKEOVER
+       && !this.takeoverRecoveryRequired) {
+    zaptec.cancelLocalControlPreparation();
+   }
+
    // Apply constraint before enabling local writes. MINIMUM can import grid power.
-   boolean local=state==State.OPENEMS;
+   boolean local=state==State.OPENEMS
+        && !zaptec.isTakeoverRecoveryPending();
    var evState=params.state();
    boolean finished=evState==EvseSingleState.FINISHED_EV_STOP
        || evState==EvseSingleState.FINISHED_ENERGY_SESSION_LIMIT;
@@ -574,11 +679,15 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
    boolean scheduledGridLock=scheduleTakeover
        && (state==State.TAKEOVER || state==State.OPENEMS);
    boolean actualGridMode="Force".equalsIgnoreCase(actual)||"Minimum".equalsIgnoreCase(actual);
-   boolean lock=this.configurationMismatch || !restLocalAllowed || power==null || scheduledGridLock || (local
+   boolean lock=this.configurationMismatch || !restLocalAllowed || power==null
+       || state==State.TAKEOVER
+        || zaptec.isTakeoverRecoveryPending()
+        || this.takeoverRecoveryRequired
+        || scheduledGridLock || (local
        ? (gridMode || actualGridMode) && localCharging : externalCharging);
    idleSince=lock?-1:(idleSince<0?now:idleSince);
    blocked=lock||(blocked&&elapsed(now,idleSince)<config.batteryReleaseSeconds()*1000L);
-   if(blocked) ess.addPowerConstraintAndValidate("EVSE Handover: max discharge",SingleOrAllPhase.ALL,Pwr.ACTIVE,Relationship.LESS_OR_EQUALS,0);
+   if(blocked && !essConstraintApplied) ess.addPowerConstraintAndValidate("EVSE Handover: max discharge",SingleOrAllPhase.ALL,Pwr.ACTIVE,Relationship.LESS_OR_EQUALS,0);
    if(local && restLocalAllowed) {
      zaptec.setExternalControlActive(false);
      zaptec.setControlSuspended(false);
@@ -588,6 +697,7 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
    publish(ControllerEvseHandover.ChannelId.ESS_DISCHARGE_BLOCKED,blocked); publish(ControllerEvseHandover.ChannelId.HANDOVER_FAILED,state==State.FAULT);
   } catch(OpenemsNamedException|RuntimeException e) {
    if(zaptec!=null) {
+     zaptec.cancelLocalControlPreparation();
      zaptec.setControlSuspended(true);
      zaptec.setExternalControlActive(true);
     }

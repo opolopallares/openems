@@ -256,6 +256,22 @@ public class ControllerEvseClusterImpl extends AbstractOpenemsComponent
 
                 batterySoc =
                         ess.getSoc().get();
+
+                // A missing LIMIT_CHARGE limit means BALANCING
+                // in the native TOU controller. Only accept this
+                // fallback with valid ESS data and actual BALANCING.
+                if (state == StateMachine.LIMIT_CHARGE
+                        && limitChargePower == null
+                        && batterySoc != null
+                        && batterySoc >= 0
+                        && batterySoc <= 100
+                        && allowedChargePower != null
+                        && allowedChargePower <= 0
+                        && ess.getCapacity().orElse(0) > 0
+                        && tou.getStateMachineChannel().value().isDefined()
+                        && tou.getStateMachine() == StateMachine.BALANCING) {
+                    strategy = BatteryStrategy.BALANCING;
+                }
             }
 
         } catch (OpenemsNamedException | ClassCastException e) {

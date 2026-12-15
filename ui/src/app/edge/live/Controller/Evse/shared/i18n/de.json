@@ -1,5 +1,28 @@
 {
     "EVSE_SINGLE": {
+        "DASHBOARD": {
+            "VEHICLE_BATTERY": "Fahrzeugbatterie",
+            "SOC_SOURCE": "SoC via Tibber",
+            "SMART_CHARGING": "Smart Charging",
+            "ACTIVE": "Aktiv",
+            "INACTIVE": "Inaktiv",
+            "CHARGE_MODE": "Lademodus",
+            "OWNERSHIP": "Steuerungshoheit",
+            "HYBRID_DESCRIPTION": "OpenEMS und Tibber",
+            "TIBBER_DESCRIPTION": "Externe Ladesteuerung",
+            "ACTIVE_OWNER": "Aktuelle Steuerung",
+            "HANDOVER_STATE": "Übergabezustand",
+            "BATTERY_LOCK": "Batteriesperre",
+            "PV_SURPLUS": "PV-Überschuss",
+            "PHASE_MODE": "Phasenmodus",
+            "SINGLE_PHASE": "Einphasig",
+            "THREE_PHASE": "Dreiphasig",
+            "BATTERY_PRIORITY": "Speicherpriorität",
+            "TARGET_BUFFER": "Zielpuffer",
+            "BUDGET_VALID": "Budget gültig",
+            "WAITING_FOR_DATA": "Warte auf Budgetdaten",
+            "NATIVE_ACTIVE": "Native OpenEMS-Strategie aktiv"
+        },
         "TOU_BUDGET": {
             "TITLE": "PV-Ladestrategie",
             "OPTIMIZED": "TOU-optimiert",

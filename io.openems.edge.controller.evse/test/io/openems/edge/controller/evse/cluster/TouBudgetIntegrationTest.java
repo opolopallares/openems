@@ -19,34 +19,56 @@ class TouBudgetIntegrationTest {
 
     @ParameterizedTest
     @CsvSource({
-        "false, BALANCING,       80, 95, 7000",
-        "true,  BALANCING,       80, 95, 2000",
-        "true,  DELAY_DISCHARGE, 80, 95, 2000",
-        "true,  LIMIT_CHARGE,    80, 95, 5400",
-        "true,  DELAY_CHARGE,    80, 95, 7000",
-        "true,  BALANCING,       94, 95, 2000",
-        "true,  BALANCING,       95, 95, 7000",
-        "true,  LIMIT_CHARGE,    95, 95, 7000",
-        "true,  BALANCING,       80, 80, 7000",
-        "true,  CHARGE_GRID,     80, 95, 7000",
-        "true,  DISCHARGE_GRID,  80, 95, 7000",
-        "true,  MISSING,         80, 95,    0",
-        "false, MISSING,         80, 95, 7000",
-        "true,  UNDEFINED,       80, 95,    0",
-        "false, UNDEFINED,       80, 95, 7000"
+        "false, BALANCING,       80, 95, 7000, BALANCING, 1500, 20000",
+        "true,  BALANCING,       80, 95, 2000, BALANCING, 1500, 20000",
+        "true,  DELAY_DISCHARGE, 80, 95, 2000, BALANCING, 1500, 20000",
+        "true,  LIMIT_CHARGE,    80, 95, 5400, BALANCING, 1500, 20000",
+        "true,  DELAY_CHARGE,    80, 95, 7000, BALANCING, 1500, 20000",
+        "true,  BALANCING,       94, 95, 2000, BALANCING, 1500, 20000",
+        "true,  BALANCING,       95, 95, 7000, BALANCING, 1500, 20000",
+        "true,  LIMIT_CHARGE,    95, 95, 7000, BALANCING, 1500, 20000",
+        "true,  BALANCING,       80, 80, 7000, BALANCING, 1500, 20000",
+        "true,  CHARGE_GRID,     80, 95, 7000, BALANCING, 1500, 20000",
+        "true,  DISCHARGE_GRID,  80, 95, 7000, BALANCING, 1500, 20000",
+        "true,  MISSING,         80, 95,    0, BALANCING, 1500, 20000",
+        "false, MISSING,         80, 95, 7000, BALANCING, 1500, 20000",
+        "true,  UNDEFINED,       80, 95,    0, BALANCING, 1500, 20000",
+        "false, UNDEFINED,       80, 95, 7000, BALANCING, 1500, 20000",
+
+        // LIMIT_CHARGE without an actual limit
+        "true, LIMIT_CHARGE, 80, 95, 2000, BALANCING, , 20000",
+        "true, LIMIT_CHARGE, 95, 95, 7000, BALANCING, , 20000",
+
+        // Unexpected missing limit: fail closed
+        "true, LIMIT_CHARGE, 80, 95, 0, LIMIT_CHARGE, , 20000",
+        "true, LIMIT_CHARGE, 80, 95, 0, UNDEFINED, , 20000",
+
+        // Missing or invalid ESS capacity: fail closed
+        "true, LIMIT_CHARGE, 80, 95, 0, BALANCING, , 0",
+
+        // Explicit limits must not trigger the fallback
+        "true, LIMIT_CHARGE, 80, 95, 6900, BALANCING, 0, 20000",
+        "true, LIMIT_CHARGE, 80, 95, 5400, BALANCING, 1500, 20000",
+
+        // Native mode remains unaffected
+        "false, LIMIT_CHARGE, 80, 95, 7000, BALANCING, , 20000"
     })
     void testBudgetSelection(
             boolean enabled,
             String state,
             int soc,
             int prioritySoc,
-            int expectedBudget) throws Exception {
+            int expectedBudget,
+            String actualState,
+            Integer limitChargePower,
+            int capacity) throws Exception {
 
         final var sum = new DummySum()
                 .withGridActivePower(-2000)
                 .withEssDischargePower(-5000);
 
         final var ess = new DummyManagedSymmetricEss("batteryInverter0")
+                .withCapacity(capacity)
                 .withAllowedChargePower(-5000)
                 .withSoc(soc);
 
@@ -70,8 +92,16 @@ class TouBudgetIntegrationTest {
                         .thenReturn(StateMachine.valueOf(state));
             }
 
+            when(tou.getStateMachineChannel().value().isDefined())
+                    .thenReturn(!"UNDEFINED".equals(actualState));
+
+            if (!"UNDEFINED".equals(actualState)) {
+                when(tou.getStateMachine())
+                        .thenReturn(StateMachine.valueOf(actualState));
+            }
+
             when(tou.getLimitChargePower().get())
-                    .thenReturn(1500);
+                    .thenReturn(limitChargePower);
 
             components = new OpenemsComponent[] { ess, tou };
         }

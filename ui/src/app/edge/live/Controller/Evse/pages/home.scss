@@ -1,0 +1,491 @@
+:host {
+    --evse-accent: var(--ion-color-primary);
+    --evse-accent-soft: rgba(var(--ion-color-primary-rgb), 0.09);
+    --evse-border: rgba(var(--ion-text-color-rgb, 128, 128, 128), 0.12);
+    --evse-surface: var(--ion-card-background, var(--ion-background-color));
+    --evse-muted: var(--ion-color-medium);
+}
+
+.evse-dashboard {
+    width: 100%;
+    max-width: 760px;
+    margin: 0 auto;
+    padding: 8px 16px;
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+}
+
+.evse-card {
+    background: var(--evse-surface);
+    border: 1px solid var(--evse-border);
+    border-radius: 18px;
+    padding: 20px;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.035);
+}
+
+.evse-section-heading {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 14px;
+
+    ion-icon {
+        color: var(--evse-accent);
+        font-size: 23px;
+    }
+
+    h2 {
+        font-size: 17px;
+        font-weight: 600;
+        margin: 0;
+    }
+}
+
+.evse-subheading {
+    margin-top: 24px;
+}
+
+.evse-mode-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+}
+
+.evse-mode-card {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    justify-content: flex-start;
+    gap: 8px;
+    min-width: 0;
+    min-height: 100px;
+    padding: 14px;
+    border: 1px solid var(--evse-border);
+    border-radius: 13px;
+    background: var(--evse-surface);
+    color: var(--ion-text-color);
+    font-family: inherit;
+    text-align: left;
+    cursor: pointer;
+    transition: background 150ms, border-color 150ms;
+
+    span {
+        font-size: 14px;
+        font-weight: 600;
+        line-height: 1.35;
+        overflow-wrap: anywhere;
+    }
+
+    small {
+        color: var(--evse-muted);
+        font-size: 12px;
+        line-height: 1.4;
+    }
+
+    &.selected {
+        border-color: var(--evse-accent);
+        background: var(--evse-accent-soft);
+
+        .evse-mode-icons {
+            color: var(--evse-accent);
+        }
+    }
+
+    &:disabled {
+        opacity: 0.55;
+        cursor: wait;
+    }
+
+    &:focus-visible {
+        outline: 2px solid var(--evse-accent);
+        outline-offset: 3px;
+    }
+}
+
+.evse-mode-icons {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    color: var(--evse-muted);
+
+    ion-icon {
+        font-size: 25px;
+    }
+
+    .evse-mode-check {
+        font-size: 19px;
+        color: var(--evse-accent);
+    }
+}
+
+.evse-status-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    margin-top: 18px;
+    padding: 15px;
+    border-radius: 12px;
+    background: rgba(var(--ion-text-color-rgb, 128, 128, 128), 0.045);
+}
+
+.evse-status-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 13px;
+
+    strong {
+        text-align: right;
+        overflow-wrap: anywhere;
+    }
+}
+
+.evse-muted {
+    color: var(--evse-muted);
+    font-size: 12px;
+}
+
+.vehicle-header {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+}
+
+.evse-feature-icon {
+    color: var(--evse-accent);
+    font-size: 34px;
+    flex-shrink: 0;
+}
+
+.vehicle-heading {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    gap: 5px;
+}
+
+.vehicle-soc {
+    font-size: 30px;
+    font-weight: 650;
+    color: var(--evse-accent);
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+}
+
+.evse-battery-track {
+    height: 12px;
+    margin: 18px 0;
+    border-radius: 8px;
+    background: rgba(var(--ion-text-color-rgb, 128, 128, 128), 0.10);
+    overflow: hidden;
+}
+
+.evse-battery-fill {
+    height: 100%;
+    border-radius: inherit;
+    background: var(--evse-accent);
+    transition: width 300ms ease;
+}
+
+@media (max-width: 420px) {
+    .evse-dashboard {
+        padding: 8px 10px;
+    }
+
+    .evse-card {
+        padding: 14px;
+    }
+
+    .evse-mode-grid {
+        gap: 8px;
+    }
+
+    .evse-mode-card {
+        padding: 12px;
+    }
+
+    .vehicle-soc {
+        font-size: 25px;
+    }
+}
+
+
+/* TOU strategy */
+
+.evse-strategy-segment {
+    margin-bottom: 16px;
+    border-radius: 12px;
+}
+
+.evse-strategy-segment ion-segment-button {
+    --border-radius: 10px;
+    min-width: 0;
+    font-size: 13px;
+    text-transform: none;
+}
+
+.tou-priority {
+    padding-top: 6px;
+}
+
+.tou-soc {
+    font-size: 28px;
+    color: var(--evse-accent);
+    font-variant-numeric: tabular-nums;
+}
+
+.tou-priority ion-range {
+    --bar-height: 5px;
+    --bar-border-radius: 5px;
+    --knob-size: 20px;
+    padding-top: 8px;
+    padding-bottom: 14px;
+}
+
+.tou-reserve-track {
+    margin: 8px 0 12px;
+}
+
+.tou-description {
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--evse-muted);
+    margin: 8px 0 16px;
+}
+
+.tou-metrics {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    padding-top: 16px;
+    margin-top: 16px;
+    border-top: 1px solid var(--evse-border);
+}
+
+.tou-metric {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    min-width: 0;
+
+    span {
+        font-size: 12px;
+        color: var(--evse-muted);
+        line-height: 1.4;
+    }
+
+    strong {
+        font-size: 23px;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+    }
+}
+
+.tou-metric-wide {
+    grid-column: 1 / -1;
+    flex-direction: row;
+    justify-content: space-between;
+    align-items: center;
+
+    strong {
+        font-size: 16px;
+    }
+}
+
+.tou-active-budget {
+    margin-top: 20px;
+    padding: 18px;
+    border-radius: 14px;
+    background: var(--evse-accent-soft);
+}
+
+.tou-active-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+
+    div {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+    }
+
+    span {
+        font-size: 13px;
+        color: var(--evse-muted);
+    }
+
+    strong {
+        font-size: 34px;
+        font-weight: 650;
+        color: var(--evse-accent);
+        font-variant-numeric: tabular-nums;
+    }
+
+    ion-icon {
+        color: var(--evse-accent);
+        font-size: 42px;
+        flex-shrink: 0;
+    }
+}
+
+.tou-validity {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 12px;
+    font-size: 12px;
+    color: var(--evse-muted);
+
+    &.valid {
+        color: var(--ion-color-success-shade);
+    }
+
+    &.invalid {
+        color: var(--ion-color-warning-shade);
+    }
+}
+
+
+/* Compact wallbox overview */
+
+.evse-overview-card {
+    padding: 14px 18px;
+}
+
+.evse-overview-row {
+    min-height: 100px;
+}
+
+.evse-device-image {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 8px;
+
+    oe-img {
+        display: block;
+        width: 100%;
+        max-width: 115px;
+    }
+}
+
+.evse-device-details {
+    padding-left: 12px;
+    min-width: 0;
+    font-size: 13px;
+}
+
+@media (max-width: 420px) {
+    .evse-overview-card {
+        padding: 10px;
+    }
+
+    .evse-device-image oe-img {
+        max-width: 85px;
+    }
+
+    .evse-device-details {
+        padding-left: 4px;
+    }
+}
+
+
+/* Responsive EVSE dashboard.
+ * Preserve the existing mobile layout.
+ */
+.evse-dashboard-container {
+  width: 100%;
+  container-type: inline-size;
+}
+
+@container (min-width: 1000px) {
+  .evse-dashboard-layout:has(.evse-control-card):has(.tou-card) {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+    width: 100%;
+    max-width: 1560px;
+    margin: 0 auto;
+    padding: 8px 16px;
+    box-sizing: border-box;
+    align-items: start;
+
+    > .evse-dashboard {
+      display: contents;
+    }
+
+    .evse-overview-card {
+      grid-column: 1;
+      grid-row: 1;
+      align-self: stretch;
+    }
+
+    .vehicle-card {
+      grid-column: 2;
+      grid-row: 1;
+      align-self: stretch;
+    }
+
+    .evse-control-card {
+      grid-column: 1;
+      grid-row: 2;
+    }
+
+    .tou-card {
+      grid-column: 2;
+      grid-row: 2;
+    }
+
+    &:not(:has(.vehicle-card)) {
+      .evse-overview-card {
+        grid-column: 1 / -1;
+      }
+    }
+  }
+}
+
+
+/* Desktop typography refinement */
+@container (min-width: 1000px) {
+  .evse-dashboard-layout:has(.evse-control-card):has(.tou-card) {
+    gap: 20px;
+
+    .evse-card {
+      padding: 24px;
+      font-size: 15px;
+    }
+
+    .evse-mode-card {
+      min-height: 120px;
+      padding: 18px;
+      font-size: 15px;
+    }
+
+    .evse-status-panel {
+      font-size: 14px;
+      gap: 14px;
+    }
+
+    .evse-device-details {
+      font-size: 15px;
+    }
+
+    .evse-device-image oe-img {
+      max-width: 140px;
+    }
+
+    .vehicle-soc {
+      font-size: 38px;
+    }
+
+    .tou-active-header strong {
+      font-size: 42px;
+    }
+  }
+}

@@ -47,6 +47,16 @@ class TouEvseSchedulerIntegrationTest {
             boolean reverseOrder,
             Mode evseMode,
             int targetPeriod) {
+        return simulate(useTouBudget, reverseOrder, evseMode,
+                targetPeriod, StateMachine.BALANCING);
+    }
+
+    private static Result simulate(
+            boolean useTouBudget,
+            boolean reverseOrder,
+            Mode evseMode,
+            int targetPeriod,
+            StateMachine touMode) {
 
         final var clock = TestUtils.createDummyClock();
 
@@ -81,7 +91,7 @@ class TouEvseSchedulerIntegrationTest {
                 cmp -> EnergyScheduler.buildEnergyScheduleHandler(
                         cmp,
                         () -> new EnergyScheduler.Config(
-                                List.of(StateMachine.BALANCING),
+                                List.of(touMode),
                                 null, null)))
                 .getEnergyScheduleHandler();
 
@@ -122,6 +132,35 @@ class TouEvseSchedulerIntegrationTest {
         assertEquals(0, result.evEnergy());
         assertTrue(result.essEnergy() < 0);
         assertEquals(0, result.gridEnergy());
+    }
+
+    @Test
+    void testLimitChargeWithoutLimitFallsBackToBalancing() {
+        final var balancing = simulate(
+                true, false, Mode.SURPLUS,
+                30, StateMachine.BALANCING);
+
+        final var limitCharge = simulate(
+                true, false, Mode.SURPLUS,
+                30, StateMachine.LIMIT_CHARGE);
+
+        assertTrue(limitCharge.planPublished());
+        assertTrue(limitCharge.dependencyRegistered());
+        assertEquals(balancing, limitCharge);
+    }
+
+    @Test
+    void testLimitChargeFallbackWithReverseHandlerOrder() {
+        final var balancing = simulate(
+                true, false, Mode.SURPLUS,
+                30, StateMachine.BALANCING);
+
+        final var limitCharge = simulate(
+                true, true, Mode.SURPLUS,
+                30, StateMachine.LIMIT_CHARGE);
+
+        assertTrue(limitCharge.planPublished());
+        assertEquals(balancing, limitCharge);
     }
 
     @Test

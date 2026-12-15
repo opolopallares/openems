@@ -1,12 +1,16 @@
 @if (isInitialized) {
   <oe-navigation-view [forceFavorite]="true" [title]="this.component.alias" [component]="component" [formGroup]="formGroup">
-    <ion-grid class="ion-no-padding">
-      <ion-row class="ion-justify-content-center ion-align-items-center ion-padding">
-        <ion-col size-md="4" size-xs="9">
+    <div class="evse-dashboard-container">
+    <div class="evse-dashboard-layout">
+    <div class="evse-dashboard">
+      <section class="evse-card evse-overview-card">
+        <ion-grid class="ion-no-padding">
+      <ion-row class="ion-align-items-center evse-overview-row">
+        <ion-col size="4" class="evse-device-image">
           <oe-img [img]="img"></oe-img>
         </ion-col>
         @if (!imgDidLoad) {
-          <ion-col size-md="4" size-xs="9">
+          <ion-col size="8" class="evse-device-details">
             @if (!handover) {
             <oe-modal-line [name]="'EDGE.INDEX.WIDGETS.EVSE.CHARGE_MODE' | translate" [converter]="CONVERT_TO_MODE_LABEL" [channelAddress]="component.id + '/_PropertyMode'"> </oe-modal-line>
             }
@@ -19,66 +23,179 @@
           </ion-col>
         }
       </ion-row>
-    </ion-grid>
+        </ion-grid>
+      </section>
+    </div>
     @if (handover) {
-      <ion-grid class="ion-padding-horizontal">
-        <ion-row>
-          <ion-col size="12" size-md="6" offset-md="3">
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:0.9rem">
-              <span>Steuerungshoheit</span><strong>{{ live['ActiveOwner'] ?? '–' }}</strong>
-              <span>Übergabezustand</span><span>{{ live['HandoverState'] ?? '–' }}</span>
-              <span>Batteriesperre</span><span>{{ live['EssDischargeBlocked'] == null ? '–' : live['EssDischargeBlocked'] ? 'Aktiv' : 'Inaktiv' }}</span>
-              <span>PV-Überschuss</span><span>{{ live['AvailablePvSurplus'] == null ? '–' : live['AvailablePvSurplus'] + ' W' }}</span>
-              @if (evseCluster && useTouBudget) {
-                <span>{{ 'EVSE_SINGLE.TOU_BUDGET.HANDOVER_POWER' | translate }}</span>
-                <span>{{ live['EffectivePvBudget'] == null
-                  ? '–' : live['EffectivePvBudget'] + ' W' }}</span>
-              }
-              @if (chargePointComponent?.factoryId === 'Evse.ChargePoint.Zaptec') {
-                <span>Phasenmodus</span><span>{{ live['PhaseMode'] === 1 ? 'Einphasig' : live['PhaseMode'] === 4 ? 'Dreiphasig' : '–' }}</span>
-              }
+      <div class="evse-dashboard">
+
+        @if (vehicleSoc !== null) {
+          <section class="evse-card vehicle-card">
+            <div class="vehicle-header">
+              <ion-icon name="car-sport-outline"
+                class="evse-feature-icon"></ion-icon>
+
+              <div class="vehicle-heading">
+                <strong>{{ 'EVSE_SINGLE.DASHBOARD.VEHICLE_BATTERY' | translate }}</strong>
+                <span class="evse-muted">{{ 'EVSE_SINGLE.DASHBOARD.SOC_SOURCE' | translate }}</span>
+              </div>
+
+              <div class="vehicle-soc">{{ vehicleSoc }} %</div>
             </div>
-          </ion-col>
-        </ion-row>
-        <ion-row class="ion-justify-content-center">
-          @for (mode of modes; track mode.value) {
-            <ion-col size="6" size-sm="4" size-md="3">
-              <ion-button expand="block" [fill]="selectedMode === mode.value ? 'solid' : 'outline'"
-                [disabled]="savingMode" (click)="selectMode(mode.value)">
-                <ion-icon slot="start" [name]="mode.icon"></ion-icon>
-                <span style="white-space:normal">{{ mode.label | translate }}</span>
-              </ion-button>
-            </ion-col>
-          }
-        </ion-row>
-      </ion-grid>
+
+            <div class="evse-battery-track">
+              <div class="evse-battery-fill"
+                [style.width.%]="vehicleSoc"></div>
+            </div>
+
+            <div class="evse-status-row">
+              <span class="evse-muted">{{ 'EVSE_SINGLE.DASHBOARD.SMART_CHARGING' | translate }}</span>
+              <strong>
+                {{ vehicleSmartCharging === null ? '–'
+                    : vehicleSmartCharging ? ('EVSE_SINGLE.DASHBOARD.ACTIVE' | translate) : ('EVSE_SINGLE.DASHBOARD.INACTIVE' | translate) }}
+              </strong>
+            </div>
+          </section>
+        }
+
+        <section class="evse-card evse-control-card">
+          <div class="evse-section-heading">
+            <ion-icon name="flash-outline"></ion-icon>
+            <h2>{{ 'EVSE_SINGLE.DASHBOARD.CHARGE_MODE' | translate }}</h2>
+          </div>
+
+          <div class="evse-mode-grid">
+            @for (mode of localModes; track mode.value) {
+              <button type="button"
+                class="evse-mode-card"
+                [class.selected]="selectedMode === mode.value"
+                [attr.aria-pressed]="selectedMode === mode.value"
+                [disabled]="savingMode"
+                (click)="selectMode(mode.value)">
+
+                <div class="evse-mode-icons">
+                  <ion-icon [name]="mode.icon"></ion-icon>
+                  @if (selectedMode === mode.value) {
+                    <ion-icon name="checkmark-circle"
+                      class="evse-mode-check"></ion-icon>
+                  }
+                </div>
+
+                <span>{{ mode.label | translate }}</span>
+              </button>
+            }
+          </div>
+
+          <div class="evse-section-heading evse-subheading">
+            <ion-icon name="swap-horizontal-outline"></ion-icon>
+            <h2>{{ 'EVSE_SINGLE.DASHBOARD.OWNERSHIP' | translate }}</h2>
+          </div>
+
+          <div class="evse-mode-grid">
+            @for (mode of externalModes; track mode.value) {
+              <button type="button"
+                class="evse-mode-card"
+                [class.selected]="selectedMode === mode.value"
+                [attr.aria-pressed]="selectedMode === mode.value"
+                [disabled]="savingMode"
+                (click)="selectMode(mode.value)">
+
+                <div class="evse-mode-icons">
+                  <ion-icon [name]="mode.icon"></ion-icon>
+                  @if (selectedMode === mode.value) {
+                    <ion-icon name="checkmark-circle"
+                      class="evse-mode-check"></ion-icon>
+                  }
+                </div>
+
+                <span>{{ mode.label | translate }}</span>
+                <small>
+                  {{ mode.value === 'HYBRID'
+                    ? ('EVSE_SINGLE.DASHBOARD.HYBRID_DESCRIPTION' | translate)
+                    : ('EVSE_SINGLE.DASHBOARD.TIBBER_DESCRIPTION' | translate) }}
+                </small>
+              </button>
+            }
+          </div>
+
+          <div class="evse-status-panel">
+            <div class="evse-status-row">
+              <span>{{ 'EVSE_SINGLE.DASHBOARD.ACTIVE_OWNER' | translate }}</span>
+              <strong>{{ live['ActiveOwner'] ?? '–' }}</strong>
+            </div>
+
+            <div class="evse-status-row">
+              <span>{{ 'EVSE_SINGLE.DASHBOARD.HANDOVER_STATE' | translate }}</span>
+              <strong>{{ live['HandoverState'] ?? '–' }}</strong>
+            </div>
+
+            <div class="evse-status-row">
+              <span>{{ 'EVSE_SINGLE.DASHBOARD.BATTERY_LOCK' | translate }}</span>
+              <strong>
+                {{ asBoolean(live['EssDischargeBlocked']) === null
+                    ? '–'
+                    : asBoolean(live['EssDischargeBlocked'])
+                      ? ('EVSE_SINGLE.DASHBOARD.ACTIVE' | translate) : ('EVSE_SINGLE.DASHBOARD.INACTIVE' | translate) }}
+              </strong>
+            </div>
+
+            <div class="evse-status-row">
+              <span>{{ 'EVSE_SINGLE.DASHBOARD.PV_SURPLUS' | translate }}</span>
+              <strong>{{ live['AvailablePvSurplus'] == null
+                ? '–' : live['AvailablePvSurplus'] + ' W' }}</strong>
+            </div>
+
+            @if (evseCluster && useTouBudget) {
+              <div class="evse-status-row">
+                <span>{{ 'EVSE_SINGLE.TOU_BUDGET.HANDOVER_POWER'
+                    | translate }}</span>
+                <strong>{{ live['EffectivePvBudget'] == null
+                  ? '–' : live['EffectivePvBudget'] + ' W' }}</strong>
+              </div>
+            }
+
+            @if (chargePointComponent?.factoryId === 'Evse.ChargePoint.Zaptec') {
+              <div class="evse-status-row">
+                <span>{{ 'EVSE_SINGLE.DASHBOARD.PHASE_MODE' | translate }}</span>
+                <strong>{{ live['PhaseMode'] === 1
+                    ? ('EVSE_SINGLE.DASHBOARD.SINGLE_PHASE' | translate)
+                    : live['PhaseMode'] === 4
+                      ? ('EVSE_SINGLE.DASHBOARD.THREE_PHASE' | translate) : '–' }}</strong>
+              </div>
+            }
+          </div>
+        </section>
+      </div>
     }
     @if (evseCluster) {
-      <ion-grid class="ion-padding-horizontal">
-        <ion-row>
-          <ion-col size="12" size-md="6" offset-md="3">
+      <div class="evse-dashboard">
+        <section class="evse-card tou-card">
 
-            <h5>{{ 'EVSE_SINGLE.TOU_BUDGET.TITLE' | translate }}</h5>
+          <div class="evse-section-heading">
+            <ion-icon name="sunny-outline"></ion-icon>
+            <h2>{{ 'EVSE_SINGLE.TOU_BUDGET.TITLE' | translate }}</h2>
+          </div>
 
-            <ion-segment
-              [value]="useTouBudget ? 'tou' : 'native'"
-              [disabled]="savingTouBudget"
-              (ionChange)="onTouBudgetChange($event.detail.value)">
-              <ion-segment-button value="native">
-                <ion-label>OpenEMS</ion-label>
-              </ion-segment-button>
-              <ion-segment-button value="tou">
-                <ion-label>{{ 'EVSE_SINGLE.TOU_BUDGET.OPTIMIZED' | translate }}</ion-label>
-              </ion-segment-button>
-            </ion-segment>
+          <ion-segment class="evse-strategy-segment"
+            [value]="useTouBudget ? 'tou' : 'native'"
+            [disabled]="savingTouBudget"
+            (ionChange)="onTouBudgetChange($event.detail.value)">
+            <ion-segment-button value="native">
+              <ion-label>OpenEMS</ion-label>
+            </ion-segment-button>
+            <ion-segment-button value="tou">
+              <ion-label>{{ 'EVSE_SINGLE.TOU_BUDGET.OPTIMIZED'
+                | translate }}</ion-label>
+            </ion-segment-button>
+          </ion-segment>
 
-            @if (useTouBudget) {
-              <ion-item lines="none">
-                <ion-label>
-                  {{ 'EVSE_SINGLE.TOU_BUDGET.PRIORITY_SOC' | translate }}
-                </ion-label>
-                <strong slot="end">{{ batteryPrioritySoc }} %</strong>
-              </ion-item>
+          @if (useTouBudget) {
+            <div class="tou-priority">
+              <div class="evse-status-row">
+                <span>{{ 'EVSE_SINGLE.TOU_BUDGET.PRIORITY_SOC'
+                    | translate }}</span>
+                <strong class="tou-soc">{{ batteryPrioritySoc }} %</strong>
+              </div>
 
               <ion-range
                 [min]="0" [max]="100" [step]="1"
@@ -89,51 +206,92 @@
                 (ionChange)="onBatteryPrioritySocChange($event.detail.value)">
               </ion-range>
 
-              <ion-note>
+              <div class="evse-status-row evse-muted">
+                <span>{{ 'EVSE_SINGLE.DASHBOARD.BATTERY_PRIORITY' | translate }}</span>
+                @if (batteryReserveKwh !== null) {
+                  <span>{{ 'EVSE_SINGLE.DASHBOARD.TARGET_BUFFER' | translate }}:
+                    {{ batteryReserveKwh | number:'1.0-1' }} kWh
+                  </span>
+                }
+              </div>
+
+              <div class="evse-battery-track tou-reserve-track">
+                <div class="evse-battery-fill"
+                  [style.width.%]="batteryPrioritySoc"></div>
+              </div>
+
+              <p class="tou-description">
                 {{ 'EVSE_SINGLE.TOU_BUDGET.PRIORITY_INFO'
                     | translate: { soc: batteryPrioritySoc } }}
-              </ion-note>
-            }
+              </p>
+            </div>
+          }
 
-            <div style="display:grid;grid-template-columns:1fr auto;gap:8px;margin-top:16px">
-              <span>{{ 'EVSE_SINGLE.TOU_BUDGET.NATIVE_POWER' | translate }}</span>
-              <strong>{{ budgetLive['NativeExcessPower'] == null
-                ? '–' : budgetLive['NativeExcessPower'] + ' W' }}</strong>
-
-              <span>{{ 'EVSE_SINGLE.TOU_BUDGET.BATTERY_RESERVED' | translate }}</span>
-              <strong>{{ budgetLive['BatteryReservedPower'] == null
-                ? '–' : budgetLive['BatteryReservedPower'] + ' W' }}</strong>
-
-              <span>{{ 'EVSE_SINGLE.TOU_BUDGET.TOU_POWER' | translate }}</span>
-              <strong>{{ budgetLive['TouExcessPower'] == null
-                ? '–' : budgetLive['TouExcessPower'] + ' W' }}</strong>
-
-              <strong>{{ 'EVSE_SINGLE.TOU_BUDGET.ACTIVE_POWER' | translate }}</strong>
-              <strong>
-                @if (budgetLive['TouBudgetActive'] === true) {
-                  {{ budgetLive['TouBudgetValid'] === false
-                    ? '0 W'
-                    : budgetLive['TouExcessPower'] == null
-                      ? '–' : budgetLive['TouExcessPower'] + ' W' }}
-                } @else if (budgetLive['TouBudgetActive'] === false) {
-                  {{ budgetLive['NativeExcessPower'] == null
-                    ? '–' : budgetLive['NativeExcessPower'] + ' W' }}
-                } @else {
-                  –
-                }
-              </strong>
+          <div class="tou-metrics">
+            <div class="tou-metric">
+              <span>{{ 'EVSE_SINGLE.TOU_BUDGET.NATIVE_POWER'
+                  | translate }}</span>
+              <strong>{{ formatPower(
+                budgetLive['NativeExcessPower']) }}</strong>
             </div>
 
-            @if (useTouBudget && budgetLive['TouBudgetValid'] === false) {
-              <ion-note color="warning">
-                {{ 'EVSE_SINGLE.TOU_BUDGET.INVALID' | translate }}
-              </ion-note>
-            }
+            <div class="tou-metric">
+              <span>{{ 'EVSE_SINGLE.TOU_BUDGET.BATTERY_RESERVED'
+                  | translate }}</span>
+              <strong>{{ formatPower(
+                budgetLive['BatteryReservedPower']) }}</strong>
+            </div>
 
-          </ion-col>
-        </ion-row>
-      </ion-grid>
+            @if (useTouBudget) {
+              <div class="tou-metric tou-metric-wide">
+                <span>{{ 'EVSE_SINGLE.TOU_BUDGET.TOU_POWER'
+                    | translate }}</span>
+                <strong>{{ formatPower(
+                  budgetLive['TouExcessPower']) }}</strong>
+              </div>
+            }
+          </div>
+
+          <div class="tou-active-budget">
+            <div class="tou-active-header">
+              <div>
+                <span>{{ 'EVSE_SINGLE.TOU_BUDGET.ACTIVE_POWER'
+                    | translate }}</span>
+                <strong>{{ formatPower(activePvBudget) }}</strong>
+              </div>
+              <ion-icon name="car-sport-outline"></ion-icon>
+            </div>
+
+            @if (budgetLive['TouBudgetActive'] === true) {
+              @if (budgetLive['TouBudgetValid'] === true) {
+                <div class="tou-validity valid">
+                  <ion-icon name="checkmark-circle-outline"></ion-icon>
+                  <span>{{ 'EVSE_SINGLE.DASHBOARD.BUDGET_VALID' | translate }}</span>
+                </div>
+              } @else if (budgetLive['TouBudgetValid'] === false) {
+                <div class="tou-validity invalid">
+                  <ion-icon name="warning-outline"></ion-icon>
+                  <span>{{ 'EVSE_SINGLE.TOU_BUDGET.INVALID'
+                    | translate }}</span>
+                </div>
+              } @else {
+                <div class="tou-validity">
+                  <span>{{ 'EVSE_SINGLE.DASHBOARD.WAITING_FOR_DATA' | translate }}</span>
+                </div>
+              }
+            } @else if (budgetLive['TouBudgetActive'] === false) {
+              <div class="tou-validity">
+                <span>{{ 'EVSE_SINGLE.DASHBOARD.NATIVE_ACTIVE' | translate }}</span>
+              </div>
+            }
+          </div>
+
+        </section>
+      </div>
     }
+
+    </div>
+    </div>
 
     @if (payloadFactory != null) {
       <oe-components-scheduler-one-tasks [payloadFactory]="payloadFactory"></oe-components-scheduler-one-tasks>

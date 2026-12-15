@@ -13,6 +13,7 @@ import { EvsePayloadFactory } from "./schedule/task/payloads/evse-payloads";
 @Component({
     selector: "oe-controller-evse-single-home",
     templateUrl: "./home.html",
+    styleUrls: ["./home.scss"],
     standalone: false,
     changeDetection: ChangeDetectionStrategy.Eager,
     styles: [
@@ -52,9 +53,90 @@ export class ModalComponent extends AbstractModal {
     protected handover: EdgeConfig.Component | null = null;
     protected savingMode = false;
 
+    protected tibberComponent: EdgeConfig.Component | null = null;
+    protected vehicleSoc: number | null = null;
+    protected vehicleSmartCharging: boolean | null = null;
+
+    protected asBoolean(value: unknown): boolean | null {
+        if (value === true || value === 1 || value === "1"
+                || value === "true") {
+            return true;
+        }
+        if (value === false || value === 0 || value === "0"
+                || value === "false") {
+            return false;
+        }
+        return null;
+    }
+
+    protected get localModes() {
+        return this.modes.filter(
+            m => m.value !== "HYBRID" && m.value !== "TIBBER");
+    }
+
+    protected get externalModes() {
+        return this.modes.filter(
+            m => m.value === "HYBRID" || m.value === "TIBBER");
+    }
+
     protected evseCluster: EdgeConfig.Component | null = null;
     protected useTouBudget = false;
     protected batteryPrioritySoc = 95;
+
+    protected budgetEssId: string | null = null;
+    protected budgetEssCapacity: number | null = null;
+
+    protected get batteryReserveKwh(): number | null {
+        if (this.budgetEssCapacity === null) {
+            return null;
+        }
+        return this.budgetEssCapacity
+            * (100 - this.batteryPrioritySoc) / 100000;
+    }
+
+    protected get activePvBudget(): number | null {
+        const active = this.asBoolean(
+            this.budgetLive["TouBudgetActive"]);
+
+        if (active === true) {
+            const valid = this.asBoolean(
+                this.budgetLive["TouBudgetValid"]);
+
+            if (valid === false) {
+                return 0;
+            }
+            if (valid !== true) {
+                return null;
+            }
+
+            return this.budgetLive["TouExcessPower"] ?? null;
+        }
+
+        if (active === false) {
+            return this.budgetLive["NativeExcessPower"] ?? null;
+        }
+
+        return null;
+    }
+
+    protected formatPower(value: unknown): string {
+        if (value == null || value === "") {
+            return "–";
+        }
+
+        const power = Number(value);
+
+        if (!Number.isFinite(power)) {
+            return "–";
+        }
+
+        return Math.abs(power) >= 1000
+            ? (power / 1000).toLocaleString(undefined, {
+                minimumFractionDigits: 1,
+                maximumFractionDigits: 2,
+            }) + " kW"
+            : Math.round(power) + " W";
+    }
     protected savingTouBudget = false;
 
     protected budgetLive: Record<string, any> = {};
@@ -92,13 +174,28 @@ export class ModalComponent extends AbstractModal {
 
                 return cluster.properties.enabled !== false
                     && Array.isArray(ids)
-                    && ids.includes(this.component?.id)
-                    && typeof cluster.properties["useTouBudget"] === "boolean";
+                    && ids.includes(this.component?.id);
             }) ?? null;
+
+        const essId = this.evseCluster?.properties["ess.id"]
+            ?? this.evseCluster?.properties["ess_id"]
+            ?? "batteryInverter0";
+
+        const resolvedEssId = this.evseCluster
+            && typeof essId === "string"
+            && essId.length > 0
+            ? essId : null;
+
+        if (this.budgetEssId !== resolvedEssId) {
+            this.budgetEssCapacity = null;
+        }
+
+        this.budgetEssId = resolvedEssId;
 
         if (this.evseCluster && !this.savingTouBudget) {
             this.useTouBudget =
-                this.evseCluster.properties["useTouBudget"] === true;
+                this.asBoolean(
+                this.evseCluster.properties["useTouBudget"]) === true;
 
             const soc = Number(
                 this.evseCluster.properties["batteryPrioritySoc"] ?? 95);
@@ -109,6 +206,15 @@ export class ModalComponent extends AbstractModal {
         }
         if (this.component && this.edge) {
             this.handover = HandoverMode.findHandover(this.edge, this.component);
+
+            const tibberId = this.handover?.properties["tibber.id"]
+                ?? this.handover?.properties["tibber_id"]
+                ?? "tibberSmartCharging0";
+
+            this.tibberComponent = this.handover
+                ? config.getComponent(tibberId) ?? null
+                : null;
+
             this.selectedMode = HandoverMode.selectedMode(this.component, this.handover);
             this.chargePointComponent = config.getComponentFromOtherComponentsProperty(this.component.id, "chargePoint.id");
         }
@@ -120,6 +226,19 @@ export class ModalComponent extends AbstractModal {
         if (this.evseCluster) {
             channels.push(...this.budgetChannels.map(
                 c => new ChannelAddress(this.evseCluster!.id, c)));
+        }
+
+        if (this.budgetEssId) {
+            channels.push(new ChannelAddress(
+                this.budgetEssId, "Capacity"));
+        }
+
+        if (this.tibberComponent) {
+            channels.push(...[
+                "VehicleSoc",
+                "SmartChargingEnabled",
+            ].map(c => new ChannelAddress(
+                this.tibberComponent!.id, c)));
         }
 
         if (!this.handover || !this.component) return channels;
@@ -139,10 +258,45 @@ export class ModalComponent extends AbstractModal {
     protected override onCurrentData(data: CurrentData): void {
         const values = data.allComponents;
 
+        this.budgetEssCapacity = null;
+
+        if (this.budgetEssId) {
+            const capacity = Number(
+                values[this.budgetEssId + "/Capacity"]);
+
+            if (Number.isFinite(capacity) && capacity > 0) {
+                this.budgetEssCapacity = capacity;
+            }
+        }
+
+        this.vehicleSoc = null;
+        this.vehicleSmartCharging = null;
+
+        if (this.tibberComponent) {
+            const prefix = this.tibberComponent.id + "/";
+            const rawSoc = values[prefix + "VehicleSoc"];
+
+            if (rawSoc != null && rawSoc !== "") {
+                const soc = Number(rawSoc);
+                if (Number.isFinite(soc)
+                        && soc >= 0 && soc <= 100) {
+                    this.vehicleSoc = soc;
+                }
+            }
+
+            this.vehicleSmartCharging = this.asBoolean(
+                values[prefix + "SmartChargingEnabled"]);
+        }
+
         if (this.evseCluster) {
             for (const key of this.budgetChannels) {
-                this.budgetLive[key] =
+                const value =
                     values[this.evseCluster.id + "/" + key] ?? null;
+
+                this.budgetLive[key] =
+                    key === "TouBudgetValid" || key === "TouBudgetActive"
+                        ? this.asBoolean(value)
+                        : value;
             }
         }
 

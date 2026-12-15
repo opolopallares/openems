@@ -126,21 +126,44 @@ public class EnergyScheduleTester {
 		return this.simulatePeriod(fitness, modes);
 	}
 
-	private void simulate(GlobalOptimizationContext.Period period, GlobalScheduleContext gsc, EnergyFlow.Model ef,
+	private void simulate(GlobalOptimizationContext.Period period,
+			GlobalScheduleContext gsc, EnergyFlow.Model ef,
 			Fitness.Builder fitness, int... modes) {
-		var eshIndex = 0;
-		for (var esh : this.goc.eshs()) {
-			var csc = this.cscs.get(esh);
+
+		final var handlers = this.goc.eshs();
+		final var modeIndices = new int[handlers.size()];
+
+		// Modes always refer to the original handler order.
+		int eshIndex = 0;
+		for (int i = 0; i < handlers.size(); i++) {
+			modeIndices[i] = -1;
+
+			if (handlers.get(i) instanceof
+					EnergyScheduleHandler.WithDifferentModes) {
+				modeIndices[i] = modes.length > eshIndex
+						? modes[eshIndex] : -1;
+				eshIndex++;
+			}
+		}
+
+		final var order = ef.resolveSimulationOrder(
+				handlers.stream()
+						.map(e -> e.getParentId()).toList());
+
+		for (int i : order) {
+			final var esh = handlers.get(i);
+			final var csc = this.cscs.get(esh);
+
 			switch (esh) {
 			case EnergyScheduleHandler.WithDifferentModes e -> {
-				final var modeIndex = modes.length > eshIndex //
-						? modes[eshIndex++] //
-						: -1;
-				final var preProcessedMode = e.preProcessPeriod(period, gsc, modeIndex);
-				e.simulate(period, gsc, csc, ef, preProcessedMode, fitness, false);
+				final var preProcessedMode = e.preProcessPeriod(
+						period, gsc, modeIndices[i]);
+
+				e.simulate(period, gsc, csc, ef,
+						preProcessedMode, fitness, false);
 			}
-			case EnergyScheduleHandler.WithOnlyOneMode e //
-				-> e.simulate(period, gsc, csc, ef, fitness);
+			case EnergyScheduleHandler.WithOnlyOneMode e ->
+				e.simulate(period, gsc, csc, ef, fitness);
 			}
 		}
 	}
@@ -180,6 +203,19 @@ public class EnergyScheduleTester {
 	 */
 	public SimulatedPeriod simulatePeriodWithBeforeControllers(int... modes) {
 		return this.simulatePeriodWithBeforeControllers(Fitness.builder(), modes);
+	}
+
+	/**
+	 * Simulates the given period including before-controller hooks.
+	 *
+	 * @param index the period index
+	 * @param modes simulated modes
+	 * @return the simulated period
+	 */
+	public SimulatedPeriod simulatePeriodIndexWithBeforeControllers(
+			int index, int... modes) {
+		this.nextPeriod = index;
+		return this.simulatePeriodWithBeforeControllers(modes);
 	}
 
 	/**

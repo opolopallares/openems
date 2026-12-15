@@ -168,6 +168,67 @@ public class EnergyFlow {
 	 */
 	public static class Model {
 
+		/**
+		 * Resolves the simulation order while preserving original handler
+		 * indices and respecting period-local controller dependencies.
+		 *
+		 * @param handlers component IDs in original order
+		 * @return ordered original handler indices
+		 */
+		public java.util.List<Integer> resolveSimulationOrder(
+				java.util.List<String> handlers) {
+
+			// Fast path: preserve native order without dependency sorting.
+			if (this.simulationDependencies.isEmpty()) {
+				return java.util.stream.IntStream.range(0, handlers.size())
+						.boxed().toList();
+			}
+
+			final var ids = new java.util.HashSet<>(handlers);
+
+			final var completed = new java.util.HashSet<String>();
+			final var order = new java.util.ArrayList<Integer>();
+			final var processed = new boolean[handlers.size()];
+
+			while (order.size() < handlers.size()) {
+				boolean progress = false;
+
+				for (int i = 0; i < handlers.size(); i++) {
+					if (processed[i]) {
+						continue;
+					}
+
+					final var id = handlers.get(i);
+
+					final boolean ready = this
+							.getSimulationPrerequisites(id)
+							.stream()
+							.filter(ids::contains)
+							.allMatch(completed::contains);
+
+					if (!ready) {
+						continue;
+					}
+
+					order.add(i);
+					processed[i] = true;
+					completed.add(id);
+					progress = true;
+
+					// Prefer the earliest available original index.
+					break;
+				}
+
+				if (!progress) {
+					throw new IllegalStateException(
+							"Cyclic controller simulation dependencies");
+				}
+			}
+
+			return order;
+		}
+
+
         private final java.util.Map<String, EssChargePlan> essChargePlans =
                 new java.util.HashMap<>();
 

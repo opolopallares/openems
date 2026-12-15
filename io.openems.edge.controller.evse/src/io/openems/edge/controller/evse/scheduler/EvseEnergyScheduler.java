@@ -341,8 +341,9 @@ public class EvseEnergyScheduler {
 			return 0;
 		}
 
-		final int soc = (int) Math.max(0, Math.min(100,
-				Math.round(100.0 * gsc.ess.getInitialEnergy() / capacity)));
+		final int soc = Math.max(0, Math.min(100,
+				io.openems.edge.energy.api.EnergyUtils.energyToSoc(
+						gsc.ess.getInitialEnergy(), capacity)));
 
 		final BatteryStrategy strategy = switch (plan.strategy()) {
 		case BALANCING -> BatteryStrategy.BALANCING;

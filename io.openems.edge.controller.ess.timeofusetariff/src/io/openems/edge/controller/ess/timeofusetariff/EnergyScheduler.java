@@ -363,7 +363,7 @@ public class EnergyScheduler {
 		final int maxChargePower =
 				Math.max(0, gsc.goc.ess().maxChargePower());
 
-		EssChargePlan.Strategy strategy = switch (effectiveMode) {
+		final EssChargePlan.Strategy strategy = switch (effectiveMode) {
 		case BALANCING, DELAY_DISCHARGE ->
 			EssChargePlan.Strategy.BALANCING;
 		case DELAY_CHARGE ->
@@ -380,9 +380,7 @@ public class EnergyScheduler {
 			final Integer limitChargeEnergy =
 					calculateLimitChargeEnergy(period, gsc, coc);
 
-			if (limitChargeEnergy == null) {
-				strategy = EssChargePlan.Strategy.BALANCING;
-			} else {
+			if (limitChargeEnergy != null) {
 				limitChargePower = Math.max(0,
 						period.duration()
 								.convertEnergyToPower(limitChargeEnergy));

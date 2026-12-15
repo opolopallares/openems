@@ -96,7 +96,6 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
         LOCKING,
         LOCKED,
         ZEROING,
-        STABILIZING,
         UNLOCKING,
         READY,
         RECOVERY,
@@ -106,14 +105,9 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
     private TakeoverGuardState takeoverGuardState =
             TakeoverGuardState.IDLE;
 
-    private boolean takeoverGuardStartedAtZero;
     private long takeoverGuardAcceptedAt;
     private long takeoverGuardLastWrite;
     private Instant takeoverGuardTimestampBeforeWrite;
-
-    private static final long TAKEOVER_STABILIZATION_MS = 30_000L;
-
-    private long takeoverStabilizationStartedAt;
 
     private long takeoverRecoveryLastPoll;
     private int takeoverRecoveryMatchingPolls;
@@ -1272,7 +1266,6 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
 
             this.takeoverGuardTimestampBeforeWrite =
                     this.reportedCurrentTimestamp;
-            this.takeoverGuardStartedAtZero = originalMa == 0;
             this.takeoverGuardAcceptedAt = 0L;
             this.takeoverGuardLastWrite = 0L;
 
@@ -1290,41 +1283,13 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
         }
 
         if (this.takeoverGuardState == TakeoverGuardState.LOCKED) {
-            if (!this.hasFreshState()
-                    || this.reportedCurrentMa == null
-                    || this.reportedCurrentTimestamp == null) {
-                return false;
-            }
-
-            if (this.reportedCurrentMa == 0) {
-                return true;
-            }
-
-            this.restartTakeoverGuard();
+            return this.hasFreshState()
+                    && Integer.valueOf(0).equals(this.reportedCurrentMa)
+                    && this.reportedCurrentTimestamp != null;
         }
 
         if (this.takeoverGuardState != TakeoverGuardState.LOCKING) {
             return false;
-        }
-
-        // Re-locking may start with an already zero charger limit.
-        // Confirm it with a fresh poll after successful acceptance.
-        if (this.takeoverGuardAcceptedAt > 0
-                && this.hasFreshState()
-                && this.successfulChargerPollStartedAt
-                        > this.takeoverGuardAcceptedAt
-                && Integer.valueOf(0).equals(this.reportedCurrentMa)
-                && this.reportedCurrentTimestamp != null
-                && this.reportedCurrentTimestamp.equals(
-                        this.takeoverGuardTimestampBeforeWrite)
-                && this.takeoverGuardStartedAtZero) {
-
-            this.takeoverGuardState = TakeoverGuardState.LOCKED;
-
-            LOG.info(
-                    "Zaptec takeover: existing zero-current guard reconfirmed");
-
-            return true;
         }
 
         // A failed HTTP response does not prove that the
@@ -1409,12 +1374,10 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
         this.takeoverGuardAcceptedAt = 0L;
         this.takeoverGuardLastWrite = 0L;
         this.takeoverGuardTimestampBeforeWrite = null;
-        this.takeoverGuardStartedAtZero = false;
 
         this.takeoverRecoveryLastPoll = 0L;
         this.takeoverRecoveryMatchingPolls = 0;
         this.takeoverRecoveryStartedAt = 0L;
-        this.takeoverStabilizationStartedAt = 0L;
         this.takeoverRestoreExternalOwner = false;
 
         this.takeoverRestoreLastWrite = 0L;
@@ -1426,32 +1389,6 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
         LOG.info("Zaptec takeover guard reset");
     }
 
-    /**
-     * Re-establishes a lost charger guard without replacing
-     * the original persistent charger current limit.
-     */
-    private void restartTakeoverGuard() {
-        this.cancelLocalControlPreparation();
-
-        this.takeoverStabilizationStartedAt = 0L;
-        this.takeoverGuardAcceptedAt = 0L;
-        this.takeoverGuardLastWrite = 0L;
-        this.takeoverGuardTimestampBeforeWrite =
-                this.reportedCurrentTimestamp;
-
-        this.takeoverGuardStartedAtZero =
-                this.hasFreshState()
-                && Integer.valueOf(0).equals(this.reportedCurrentMa);
-
-        this.takeoverGuardState = TakeoverGuardState.LOCKING;
-
-        LOG.warn(
-                "Zaptec takeover: charger guard lost; "
-                + "reported={} mA, original={} mA; re-locking",
-                this.reportedCurrentMa,
-                this.takeoverOriginalCurrentMa);
-    }
-
     @Override
     public synchronized boolean completeTakeoverGuard() {
         if (this.takeoverGuardState == TakeoverGuardState.READY) {
@@ -1461,30 +1398,11 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
 
         if (this.takeoverGuardState != TakeoverGuardState.LOCKED
                 && this.takeoverGuardState != TakeoverGuardState.ZEROING
-                && this.takeoverGuardState != TakeoverGuardState.STABILIZING
                 && this.takeoverGuardState != TakeoverGuardState.UNLOCKING) {
             return false;
         }
 
-        if (this.takeoverGuardState == TakeoverGuardState.LOCKED
-                || this.takeoverGuardState == TakeoverGuardState.ZEROING
-                || this.takeoverGuardState == TakeoverGuardState.STABILIZING) {
-
-            if (!this.hasFreshState()
-                    || this.reportedCurrentMa == null
-                    || this.reportedCurrentTimestamp == null) {
-
-                this.cancelLocalControlPreparation();
-                return false;
-            }
-
-            if (this.reportedCurrentMa != 0) {
-                this.restartTakeoverGuard();
-                return false;
-            }
-        }
-
-        return this.restoreTakeoverGuard(false, false);
+        return this.restoreTakeoverGuard(false);
     }
 
     /**
@@ -1508,17 +1426,15 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
         }
 
         if (this.takeoverGuardState != TakeoverGuardState.ZEROING
-                && this.takeoverGuardState != TakeoverGuardState.STABILIZING
                 && this.takeoverGuardState != TakeoverGuardState.UNLOCKING) {
             this.takeoverGuardState = TakeoverGuardState.RECOVERY;
         }
 
-        return this.restoreTakeoverGuard(externalOwnerActive, true);
+        return this.restoreTakeoverGuard(externalOwnerActive);
     }
 
     private boolean restoreTakeoverGuard(
-            boolean externalOwnerActive,
-            boolean recovery) {
+            boolean externalOwnerActive) {
         if (!this.running
                 || !this.isEnabled()
                 || !this.externalControlActive
@@ -1533,9 +1449,6 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                 || (!externalOwnerActive
                     && !this.hasInstallationControlCapability())
                 || this.writePending) {
-            if (this.takeoverGuardState == TakeoverGuardState.STABILIZING) {
-                this.cancelLocalControlPreparation();
-            }
             return false;
         }
 
@@ -1549,65 +1462,21 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                 != externalOwnerActive) {
             this.cancelLocalControlPreparation();
             this.takeoverGuardState = TakeoverGuardState.RECOVERY;
-            this.takeoverStabilizationStartedAt = 0L;
             this.takeoverRestoreExternalOwner = externalOwnerActive;
         }
 
         if (this.takeoverGuardState != TakeoverGuardState.UNLOCKING) {
-            if (this.takeoverGuardState != TakeoverGuardState.ZEROING
-                    && this.takeoverGuardState != TakeoverGuardState.STABILIZING) {
+            if (this.takeoverGuardState != TakeoverGuardState.ZEROING) {
                 this.cancelLocalControlPreparation();
-                this.takeoverStabilizationStartedAt = 0L;
                 this.takeoverGuardState = TakeoverGuardState.ZEROING;
             }
 
             if (externalOwnerActive) {
                 this.cancelLocalControlPreparation();
-                this.takeoverStabilizationStartedAt = 0L;
-
-            } else if (this.takeoverGuardState == TakeoverGuardState.ZEROING) {
-                if (!this.prepareLocalControl()) {
-                    return false;
-                }
-
-                this.takeoverStabilizationStartedAt = now;
-                this.takeoverGuardState = TakeoverGuardState.STABILIZING;
-
-                LOG.info(
-                        "Zaptec takeover: installation zero confirmed; "
-                        + "starting {} ms stabilization",
-                        TAKEOVER_STABILIZATION_MS);
-
+            } else if (!this.prepareLocalControl()) {
                 return false;
-
-            } else {
-                if (!this.isInstallationCurrentConfirmed(0)) {
-                    LOG.info(
-                            "Zaptec takeover: stabilization interrupted; "
-                            + "installation zero no longer confirmed");
-
-                    this.cancelLocalControlPreparation();
-                    this.takeoverStabilizationStartedAt = 0L;
-                    this.takeoverGuardState = TakeoverGuardState.ZEROING;
-                    return false;
-                }
-
-                final long stabilizationDeadline =
-                        this.takeoverStabilizationStartedAt
-                                + TAKEOVER_STABILIZATION_MS;
-
-                if (now < stabilizationDeadline
-                        || this.successfulInstallationPollStartedAt
-                                <= stabilizationDeadline) {
-                    return false;
-                }
-
-                LOG.info(
-                        "Zaptec takeover: installation zero stabilized for {} ms",
-                        now - this.takeoverStabilizationStartedAt);
             }
 
-            this.takeoverStabilizationStartedAt = 0L;
             this.takeoverGuardState = TakeoverGuardState.UNLOCKING;
 
             this.takeoverRecoveryStartedAt = now;
@@ -1629,23 +1498,8 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
         // Recheck the installation limit throughout restoration.
         if (!externalOwnerActive
                 && !this.isInstallationCurrentConfirmed(0)) {
-
-            if (!recovery) {
-                // The charger limit may already have been restored.
-                // Re-establish the guard before attempting another
-                // installation zero and stabilization sequence.
-                LOG.warn(
-                        "Zaptec takeover: installation zero lost "
-                        + "during unlocking; re-establishing guard");
-
-                this.restartTakeoverGuard();
-
-            } else {
-                this.cancelLocalControlPreparation();
-                this.takeoverStabilizationStartedAt = 0L;
-                this.takeoverGuardState = TakeoverGuardState.ZEROING;
-            }
-
+            this.cancelLocalControlPreparation();
+            this.takeoverGuardState = TakeoverGuardState.ZEROING;
             return false;
         }
 
@@ -1882,13 +1736,6 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
 
     @Override
     public synchronized void cancelLocalControlPreparation() {
-        if (this.takeoverGuardState == TakeoverGuardState.STABILIZING) {
-            this.takeoverGuardState = TakeoverGuardState.ZEROING;
-            this.takeoverStabilizationStartedAt = 0L;
-
-            LOG.info("Zaptec takeover: stabilization cancelled");
-        }
-
         if (this.preparingLocalControl) {
             this.localPreparationGeneration++;
         }

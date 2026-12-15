@@ -293,23 +293,6 @@ class EvseChargePointZaptecImplTest {
                     test.next(new TestCase());
 
                     assertTrue(!sut.recoverTakeoverGuard(false));
-
-                    // Passive recovery must stabilize installation zero.
-                    clock.leap(20, ChronoUnit.SECONDS);
-                    poll.run();
-                    test.next(new TestCase());
-
-                    assertTrue(!sut.recoverTakeoverGuard(false));
-                    flush.run();
-
-                    assertEquals(0, zaptec.chargerWrites.size());
-
-                    clock.leap(20, ChronoUnit.SECONDS);
-                    poll.run();
-                    test.next(new TestCase());
-
-                    assertTrue(!sut.recoverTakeoverGuard(false));
-                    assertEquals(0, zaptec.chargerWrites.size());
                 }
             }
 
@@ -389,40 +372,9 @@ class EvseChargePointZaptecImplTest {
         }
     }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(
-            strings = {
-                "NORMAL",
-                "LATE_CURRENT",
-                "REST_FAILURE",
-                "CANCELLED",
-                "GUARD_LOST",
-                "UNLOCK_BEFORE_RESTORE",
-                "UNLOCK_AFTER_RESTORE"
-            })
-    void testTakeoverGuardLifecycle(String scenario)
+    @Test
+    void testTakeoverGuardLifecycle()
             throws Exception {
-
-        final boolean unlockBefore =
-                "UNLOCK_BEFORE_RESTORE".equals(scenario);
-        final boolean unlockAfter =
-                "UNLOCK_AFTER_RESTORE".equals(scenario);
-        final boolean unlockInterrupted = unlockBefore || unlockAfter;
-
-        final boolean interrupted =
-                !"NORMAL".equals(scenario) && !unlockInterrupted;
-
-        final boolean guardLost = "GUARD_LOST".equals(scenario);
-        final int guardWrites = guardLost ? 2 : 1;
-
-        final int expectedInstallationWrites =
-                interrupted || unlockInterrupted ? 2 : 1;
-
-        final int expectedRestorationWrites =
-                guardWrites
-                + (unlockInterrupted ? 1 : 0)
-                + (unlockAfter ? 1 : 0)
-                + 1;
 
         final var clock = createDummyClock();
 
@@ -605,292 +557,12 @@ class EvseChargePointZaptecImplTest {
 
             assertTrue(!sut.completeTakeoverGuard());
 
-            // Stabilization has started. The charger guard
-            // must remain active.
-            assertTrue(!sut.completeTakeoverGuard());
-            flush.run();
-
-            assertEquals(1, zaptec.chargerWrites.size());
-
-            if (interrupted) {
-                clock.leap(10, ChronoUnit.SECONDS);
-
-                switch (scenario) {
-                    case "LATE_CURRENT" -> {
-                        zaptec.installation = INSTALLATION
-                                .replace(
-                                        "\"AvailableCurrent\": 0",
-                                        "\"AvailableCurrent\": 16")
-                                .replace(
-                                        "\"AvailableCurrentPhase1\": 0",
-                                        "\"AvailableCurrentPhase1\": 16")
-                                .replace(
-                                        "\"AvailableCurrentPhase2\": 0",
-                                        "\"AvailableCurrentPhase2\": 16")
-                                .replace(
-                                        "\"AvailableCurrentPhase3\": 0",
-                                        "\"AvailableCurrentPhase3\": 16");
-
-                        poll.run();
-                        test.next(new TestCase());
-
-                        assertTrue(!sut.completeTakeoverGuard());
-                    }
-
-                    case "REST_FAILURE" -> {
-                        zaptec.failInstallationPoll = true;
-
-                        // Exceed the installation freshness timeout.
-                        clock.leap(60, ChronoUnit.SECONDS);
-                        poll.run();
-                        test.next(new TestCase());
-
-                        assertTrue(!sut.completeTakeoverGuard());
-
-                        zaptec.failInstallationPoll = false;
-                    }
-
-                    case "CANCELLED" -> {
-                        sut.cancelLocalControlPreparation();
-                    }
-
-                    case "GUARD_LOST" -> {
-                        final var lockedChargerState = zaptec.chargerState;
-
-                        zaptec.chargerState = originalChargerState
-                                .replace(
-                                        "\"ValueAsString\": \"20\"",
-                                        "\"ValueAsString\": \"32\"")
-                                .replace(
-                                        "2026-12-08T12:00:00",
-                                        "2026-12-08T12:00:40");
-
-                        poll.run();
-                        test.next(new TestCase());
-
-                        assertTrue(!sut.completeTakeoverGuard());
-
-                        // The controller requests guard preparation again.
-                        assertTrue(!sut.prepareTakeoverGuard());
-                        flush.run();
-
-                        assertEquals(2, zaptec.chargerWrites.size());
-
-                        final var relockWrite = com.google.gson.JsonParser
-                                .parseString(zaptec.chargerWrites.getLast())
-                                .getAsJsonObject();
-
-                        assertEquals(0,
-                                relockWrite.get("maxChargeCurrent").getAsInt());
-
-                        // Preserve the original persistent limit.
-                        final var saved = com.google.gson.JsonParser
-                                .parseString(java.nio.file.Files.readString(
-                                        recoveryFile))
-                                .getAsJsonObject();
-
-                        assertEquals(20000,
-                                saved.get("originalCurrentMa").getAsInt());
-
-                        // HTTP acknowledgement is insufficient.
-                        assertTrue(!sut.prepareTakeoverGuard());
-                        assertTrue(!sut.completeTakeoverGuard());
-
-                        // Confirm the renewed guard with a newer observation.
-                        zaptec.chargerState = lockedChargerState.replace(
-                                "2026-12-08T12:00:30",
-                                "2026-12-08T12:00:50");
-
-                        clock.leap(10, ChronoUnit.SECONDS);
-                        poll.run();
-                        test.next(new TestCase());
-
-                        assertTrue(sut.prepareTakeoverGuard());
-                    }
-
-                    default -> throw new AssertionError(scenario);
-                }
-
-                flush.run();
-
-                // The charger-specific guard must remain active.
-                assertEquals(guardWrites, zaptec.chargerWrites.size());
-                assertTrue(sut.isTakeoverRecoveryPending());
-                assertTrue(java.nio.file.Files.exists(recoveryFile));
-
-                // Recover communication and re-establish zero.
-                zaptec.installation = INSTALLATION;
-
-                clock.leap(10, ChronoUnit.SECONDS);
-                poll.run();
-                test.next(new TestCase());
-
-                assertTrue(!sut.completeTakeoverGuard());
-                flush.run();
-
-                // Require a fresh poll after the new zero write.
-                clock.leap(10, ChronoUnit.SECONDS);
-                poll.run();
-                test.next(new TestCase());
-
-                assertTrue(!sut.completeTakeoverGuard());
-                flush.run();
-
-                assertEquals(guardWrites, zaptec.chargerWrites.size());
-                assertEquals(2, zaptec.writes.size());
-            }
-
-            // Still within the stabilization interval.
-            clock.leap(20, ChronoUnit.SECONDS);
-            poll.run();
-            test.next(new TestCase());
-
-            assertTrue(!sut.completeTakeoverGuard());
-            flush.run();
-
-            assertEquals(guardWrites, zaptec.chargerWrites.size());
-
-            // Elapsed time alone is insufficient.
-            clock.leap(10, ChronoUnit.SECONDS);
-
-            assertTrue(!sut.completeTakeoverGuard());
-            flush.run();
-
-            assertEquals(guardWrites, zaptec.chargerWrites.size());
-
-            // Require a new poll started after the deadline.
-            clock.leap(10, ChronoUnit.SECONDS);
-            poll.run();
-            test.next(new TestCase());
-
-            assertTrue(!sut.completeTakeoverGuard());
-
-            if (unlockInterrupted) {
-                final var lockedChargerState = zaptec.chargerState;
-
-                if (unlockAfter) {
-                    // Restore the original limit before the interruption.
-                    assertTrue(!sut.completeTakeoverGuard());
-                    flush.run();
-
-                    assertEquals(2, zaptec.chargerWrites.size());
-
-                    zaptec.chargerState = originalChargerState.replace(
-                            "2026-12-08T12:00:00",
-                            "2026-12-08T12:00:40");
-                }
-
-                // Simulate a delayed external installation write.
-                zaptec.installation = INSTALLATION
-                        .replace("\"AvailableCurrent\": 0",
-                                "\"AvailableCurrent\": 16")
-                        .replace("\"AvailableCurrentPhase1\": 0",
-                                "\"AvailableCurrentPhase1\": 16")
-                        .replace("\"AvailableCurrentPhase2\": 0",
-                                "\"AvailableCurrentPhase2\": 16")
-                        .replace("\"AvailableCurrentPhase3\": 0",
-                                "\"AvailableCurrentPhase3\": 16");
-
-                clock.leap(10, ChronoUnit.SECONDS);
-                poll.run();
-                test.next(new TestCase());
-
-                // Abort unlocking and re-establish the charger guard.
-                assertTrue(!sut.completeTakeoverGuard());
-                assertTrue(!sut.prepareTakeoverGuard());
-                flush.run();
-
-                final int relockWrites = unlockAfter ? 3 : 2;
-
-                assertEquals(relockWrites, zaptec.chargerWrites.size());
-                assertEquals(1, zaptec.writes.size());
-
-                final var relockWrite = com.google.gson.JsonParser
-                        .parseString(zaptec.chargerWrites.getLast())
-                        .getAsJsonObject();
-
-                assertEquals(0,
-                        relockWrite.get("maxChargeCurrent").getAsInt());
-
-                // Original persistent limit must remain unchanged.
-                final var saved = com.google.gson.JsonParser
-                        .parseString(java.nio.file.Files.readString(
-                                recoveryFile))
-                        .getAsJsonObject();
-
-                assertEquals(20000,
-                        saved.get("originalCurrentMa").getAsInt());
-
-                assertTrue(sut.isTakeoverRecoveryPending());
-
-                // HTTP acknowledgement alone is insufficient.
-                assertTrue(!sut.prepareTakeoverGuard());
-                assertTrue(!sut.completeTakeoverGuard());
-
-                if (unlockAfter) {
-                    // A changed charger limit requires a newer observation.
-                    zaptec.chargerState = lockedChargerState.replace(
-                            "2026-12-08T12:00:30",
-                            "2026-12-08T12:00:50");
-                } else {
-                    // Already zero: observation timestamp stays unchanged.
-                    zaptec.chargerState = lockedChargerState;
-                }
-
-                clock.leap(10, ChronoUnit.SECONDS);
-                poll.run();
-                test.next(new TestCase());
-
-                assertTrue(sut.prepareTakeoverGuard());
-
-                // Only now may installation zero be established again.
-                assertTrue(!sut.completeTakeoverGuard());
-                flush.run();
-
-                assertEquals(2, zaptec.writes.size());
-                assertEquals(relockWrites, zaptec.chargerWrites.size());
-
-                zaptec.installation = INSTALLATION;
-
-                clock.leap(10, ChronoUnit.SECONDS);
-                poll.run();
-                test.next(new TestCase());
-
-                assertTrue(!sut.completeTakeoverGuard());
-
-                // A completely new stabilization interval is required.
-                clock.leap(20, ChronoUnit.SECONDS);
-                poll.run();
-                test.next(new TestCase());
-
-                assertTrue(!sut.completeTakeoverGuard());
-                flush.run();
-
-                assertEquals(relockWrites, zaptec.chargerWrites.size());
-
-                clock.leap(10, ChronoUnit.SECONDS);
-
-                assertTrue(!sut.completeTakeoverGuard());
-                flush.run();
-
-                assertEquals(relockWrites, zaptec.chargerWrites.size());
-
-                // Fresh poll after the new stabilization deadline.
-                clock.leap(10, ChronoUnit.SECONDS);
-                poll.run();
-                test.next(new TestCase());
-
-                assertTrue(!sut.completeTakeoverGuard());
-                assertEquals(relockWrites, zaptec.chargerWrites.size());
-            }
-
             // Restoration of the original charger limit may begin.
             assertTrue(!sut.completeTakeoverGuard());
 
             flush.run();
 
-            assertEquals(expectedRestorationWrites,
-                    zaptec.chargerWrites.size());
+            assertEquals(2, zaptec.chargerWrites.size());
 
             final var restoreWrite = com.google.gson.JsonParser
                     .parseString(zaptec.chargerWrites.getLast())
@@ -926,16 +598,16 @@ class EvseChargePointZaptecImplTest {
             assertTrue(!sut.isTakeoverRecoveryPending());
             assertTrue(!java.nio.file.Files.exists(recoveryFile));
 
-            assertEquals(expectedInstallationWrites, zaptec.writes.size());
-            assertEquals(expectedRestorationWrites, zaptec.chargerWrites.size());
+            assertEquals(1, zaptec.writes.size());
+            assertEquals(2, zaptec.chargerWrites.size());
 
             // Repeated completion must not issue additional writes.
             assertTrue(sut.completeTakeoverGuard());
 
             flush.run();
 
-            assertEquals(expectedInstallationWrites, zaptec.writes.size());
-            assertEquals(expectedRestorationWrites, zaptec.chargerWrites.size());
+            assertEquals(1, zaptec.writes.size());
+            assertEquals(2, zaptec.chargerWrites.size());
 
             // Release local ownership and simulate a later
             // handover back to external control.
@@ -954,7 +626,7 @@ class EvseChargePointZaptecImplTest {
 
             flush.run();
 
-            assertEquals(expectedRestorationWrites + 1, zaptec.chargerWrites.size());
+            assertEquals(3, zaptec.chargerWrites.size());
 
             final var secondGuardWrite = com.google.gson.JsonParser
                     .parseString(zaptec.chargerWrites.getLast())

@@ -26,5 +26,28 @@ import org.osgi.service.metatype.annotations.ObjectClassDefinition;
 	@AttributeDefinition(name = "Log-Verbosity", description = "The log verbosity.")
 	LogVerbosity logVerbosity() default LogVerbosity.NONE;
 
+	@AttributeDefinition(
+            name = "Use Time-of-Use EV charging budget",
+            description = "Respect the scheduled ESS charging strategy "
+                    + "when distributing PV surplus to EVs")
+    boolean useTouBudget() default false;
+
+    @AttributeDefinition(
+            name = "Time-of-Use Controller-ID",
+            description = "ID of the Time-of-Use Tariff Controller")
+    String touController_id() default "ctrlEssTimeOfUseTariff0";
+
+    @AttributeDefinition(
+            name = "ESS-ID",
+            description = "ID of the battery storage system")
+    String ess_id() default "batteryInverter0";
+
+    @AttributeDefinition(
+            name = "Battery priority SoC [%]",
+            description = "At or above this SoC, all available PV surplus "
+                    + "may be allocated to EV charging",
+            min = "0", max = "100")
+    int batteryPrioritySoc() default 95;
+
 	String webconsole_configurationFactory_nameHint() default "Controller EVSE: Cluster of Charge-Points [{id}]";
 }

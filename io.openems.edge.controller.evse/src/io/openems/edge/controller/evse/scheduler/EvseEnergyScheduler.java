@@ -24,6 +24,8 @@ import io.openems.edge.common.userevent.schedule.ScheduleEditor;
 import io.openems.edge.controller.evse.cluster.DistributionStrategy;
 import io.openems.edge.controller.evse.cluster.LogVerbosity;
 import io.openems.edge.controller.evse.cluster.powerdistribute.EvsePowerDistributionManager;
+import io.openems.edge.controller.evse.cluster.powerdistribute.TouExcessPowerSupplier;
+import io.openems.edge.controller.evse.cluster.powerdistribute.TouExcessPowerSupplier.BatteryStrategy;
 import io.openems.edge.controller.evse.cluster.powerdistribute.RunParams;
 import io.openems.edge.controller.evse.single.ChargeSession;
 import io.openems.edge.controller.evse.single.EvseSingleState;
@@ -37,6 +39,8 @@ import io.openems.edge.energy.api.handler.EnergyScheduleHandler;
 import io.openems.edge.energy.api.handler.EshWithDifferentModes;
 import io.openems.edge.energy.api.handler.Fitness;
 import io.openems.edge.energy.api.simulation.GlobalOptimizationContext;
+import io.openems.edge.energy.api.simulation.GlobalScheduleContext;
+import io.openems.edge.energy.api.simulation.EnergyFlow;
 
 public class EvseEnergyScheduler {
 
@@ -245,9 +249,20 @@ public class EvseEnergyScheduler {
 									e -> new SingleScheduleContext(e, coc.clock))));
 				}) //
 
+				.setSimulatorBeforeControllers(
+						(componentId, period, gsc, coc, csc, ef, mode, fitness) -> {
+
+					if (coc.clusterConfig.useTouBudget()) {
+						ef.requireSimulationBefore(
+								componentId,
+								coc.clusterConfig.touControllerId());
+					}
+				})
+
 				.setSimulator((_, period, gsc, coc, csc, ef, mode, _, isFinalRun) -> {
 
-					final var surplusPower = period.duration().convertEnergyToPower(ef.getSurplus());
+					final var surplusPower = calculateSimulatedExcessPower(
+							period, gsc, ef, coc.clusterConfig);
 					final var runParams = buildRunParams(csc, period, mode);
 					final var actualModesPerComponent = runParams.stream() //
 							.collect(ImmutableMap.toImmutableMap(//
@@ -297,6 +312,58 @@ public class EvseEnergyScheduler {
 				}) //
 
 				.build();
+	}
+
+	static int calculateSimulatedExcessPower(
+			GlobalOptimizationContext.Period period,
+			GlobalScheduleContext gsc,
+			EnergyFlow.Model ef,
+			ClusterEshConfig config) {
+
+		final int surplusPower =
+				period.duration().convertEnergyToPower(ef.getSurplus());
+
+		// Preserve native simulation behaviour.
+		if (!config.useTouBudget()) {
+			return surplusPower;
+		}
+
+		final var plan =
+				ef.getEssChargePlan(config.touControllerId()).orElse(null);
+
+		if (plan == null) {
+			return 0;
+		}
+
+		final int capacity = gsc.goc.ess().totalEnergy();
+
+		if (capacity <= 0) {
+			return 0;
+		}
+
+		final int soc = (int) Math.max(0, Math.min(100,
+				Math.round(100.0 * gsc.ess.getInitialEnergy() / capacity)));
+
+		final BatteryStrategy strategy = switch (plan.strategy()) {
+		case BALANCING -> BatteryStrategy.BALANCING;
+		case DELAY_CHARGE -> BatteryStrategy.DELAY_CHARGE;
+		case LIMIT_CHARGE -> BatteryStrategy.LIMIT_CHARGE;
+		case NATIVE -> BatteryStrategy.NATIVE;
+		};
+
+		// Adapt forecast surplus to the shared budget calculation.
+		// There is no existing EV consumption in this budget.
+		final var supplier = new TouExcessPowerSupplier(
+				-surplusPower,
+				0,
+				strategy,
+				-plan.maxChargePower(),
+				plan.limitChargePower(),
+				soc,
+				config.batteryPrioritySoc(),
+				100);
+
+		return supplier.getTotalExcessPower(0);
 	}
 
 	private static ImmutableList<RunParams> buildRunParams(ClusterScheduleContext csc,
@@ -356,7 +423,18 @@ public class EvseEnergyScheduler {
 	public static record ClusterEshConfig(//
 			DistributionStrategy distributionStrategy, //
 			LogVerbosity logVerbosity, //
-			ImmutableMap<String, Params> singleParams) {
+			ImmutableMap<String, Params> singleParams, //
+			boolean useTouBudget, //
+			String touControllerId, //
+			int batteryPrioritySoc) {
+
+		public ClusterEshConfig(
+				DistributionStrategy distributionStrategy,
+				LogVerbosity logVerbosity,
+				ImmutableMap<String, Params> singleParams) {
+			this(distributionStrategy, logVerbosity, singleParams,
+					false, "ctrlEssTimeOfUseTariff0", 95);
+		}
 
 		/**
 		 * Creates a {@link ClusterEshConfig} from the given parameters.
@@ -392,14 +470,21 @@ public class EvseEnergyScheduler {
 		 */
 		public static JsonSerializer<ClusterEshConfig> serializer(Clock clock) {
 			return JsonSerializerUtil.jsonObjectSerializer(json -> {
-				return ClusterEshConfig.from(//
+				return new ClusterEshConfig(//
 						json.getEnum("distributionStrategy", DistributionStrategy.class), //
 						LogVerbosity.NONE, //
-						json.getImmutableList("params", Params.serializer(clock)) //
-				);
+						json.getImmutableList("params", Params.serializer(clock)).stream()
+								.collect(toImmutableMap(Params::ctrlSingleId, p -> p)), //
+						json.getOptionalBoolean("useTouBudget").orElse(false), //
+						json.getOptionalString("touControllerId").orElse("ctrlEssTimeOfUseTariff0"), //
+						json.getOptionalInt("batteryPrioritySoc").orElse(95));
+
 			}, obj -> {
 				return buildJsonObject() //
 						.addProperty("distributionStrategy", obj.distributionStrategy) //
+						.addProperty("useTouBudget", obj.useTouBudget) //
+						.addProperty("touControllerId", obj.touControllerId) //
+						.addProperty("batteryPrioritySoc", obj.batteryPrioritySoc) //
 						.add("params", obj.singleParams.values().stream() //
 								.map(Params.serializer(clock)::serialize) //
 								.collect(toJsonArray())) //

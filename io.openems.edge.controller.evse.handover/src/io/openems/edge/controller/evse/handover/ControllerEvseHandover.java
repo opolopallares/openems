@@ -6,6 +6,7 @@ public interface ControllerEvseHandover extends OpenemsComponent {
  enum ChannelId implements io.openems.edge.common.channel.ChannelId {
   ACTIVE_OWNER(Doc.of(OpenemsType.STRING)), HANDOVER_STATE(Doc.of(OpenemsType.STRING)),
   HANDOVER_REASON(Doc.of(OpenemsType.STRING)), AVAILABLE_PV_SURPLUS(Doc.of(OpenemsType.INTEGER)),
+  EFFECTIVE_PV_BUDGET(Doc.of(OpenemsType.INTEGER)),
   NEXT_SCHEDULED_CHARGE(Doc.of(OpenemsType.STRING)),
   SCHEDULED_CHARGE_POWER(Doc.of(OpenemsType.INTEGER)),
   SCHEDULE_TAKEOVER_REQUESTED(Doc.of(OpenemsType.BOOLEAN)),

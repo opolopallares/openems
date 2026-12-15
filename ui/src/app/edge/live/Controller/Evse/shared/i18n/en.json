@@ -1,5 +1,17 @@
 {
     "EVSE_SINGLE": {
+        "TOU_BUDGET": {
+            "TITLE": "PV charging strategy",
+            "OPTIMIZED": "TOU optimized",
+            "PRIORITY_SOC": "Battery priority up to",
+            "PRIORITY_INFO": "At {{soc}} % SoC or above, available PV surplus is preferentially allocated to the vehicle.",
+            "NATIVE_POWER": "Native surplus",
+            "BATTERY_RESERVED": "Battery power reservation",
+            "TOU_POWER": "TOU charging budget",
+            "ACTIVE_POWER": "Active surplus budget",
+            "HANDOVER_POWER": "Handover budget",
+            "INVALID": "TOU budget unavailable. No surplus budget allocated."
+        },
         "HOME": {
             "ACTUAL_MODE": {
                 "LABEL": "Actual Mode"

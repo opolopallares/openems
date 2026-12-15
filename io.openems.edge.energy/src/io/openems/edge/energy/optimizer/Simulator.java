@@ -176,8 +176,9 @@ public class Simulator {
 			}
 		}
 
-		// Simulate period
-		for (int i = 0; i < eshs.size(); i++) {
+		// Simulate period in dependency-aware order
+		for (int i : resolveSimulationOrder(
+                eshs.stream().map(e -> e.getParentId()).toList(), ef)) {
 			final var esh = eshs.get(i);
 			try {
 				var csc = cscs.get(esh);
@@ -587,4 +588,57 @@ public class Simulator {
 			this.nextPublishAt = Instant.now(Simulator.this.goc.clock()).plus(publishInterval);
 		}
 	}
+
+	/**
+	 * Resolves period-local controller dependencies while retaining
+	 * the original order wherever possible.
+	 */
+	static java.util.List<Integer> resolveSimulationOrder(
+			java.util.List<String> handlers,
+			EnergyFlow.Model ef) {
+
+		final var ids = new java.util.HashSet<>(handlers);
+
+		final var completed = new java.util.HashSet<String>();
+		final var order = new java.util.ArrayList<Integer>();
+		final var processed = new boolean[handlers.size()];
+
+		while (order.size() < handlers.size()) {
+			boolean progress = false;
+
+			for (int i = 0; i < handlers.size(); i++) {
+				if (processed[i]) {
+					continue;
+				}
+
+				final var id = handlers.get(i);
+
+				final boolean ready = ef
+						.getSimulationPrerequisites(id)
+						.stream()
+						.filter(ids::contains)
+						.allMatch(completed::contains);
+
+				if (!ready) {
+					continue;
+				}
+
+				order.add(i);
+				processed[i] = true;
+				completed.add(id);
+				progress = true;
+
+				// Prefer the earliest available original index.
+				break;
+			}
+
+			if (!progress) {
+				throw new IllegalStateException(
+						"Cyclic controller simulation dependencies");
+			}
+		}
+
+		return order;
+	}
+
 }

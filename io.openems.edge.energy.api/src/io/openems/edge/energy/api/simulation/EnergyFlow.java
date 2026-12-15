@@ -168,6 +168,75 @@ public class EnergyFlow {
 	 */
 	public static class Model {
 
+        private final java.util.Map<String, EssChargePlan> essChargePlans =
+                new java.util.HashMap<>();
+
+        private final java.util.Map<String, java.util.Set<String>>
+                simulationDependencies = new java.util.HashMap<>();
+
+        /**
+         * Requires one controller to be simulated before another.
+         *
+         * @param beforeId prerequisite controller
+         * @param afterId dependent controller
+         */
+        public void requireSimulationBefore(
+                String beforeId, String afterId) {
+
+            java.util.Objects.requireNonNull(beforeId);
+            java.util.Objects.requireNonNull(afterId);
+
+            if (beforeId.equals(afterId)) {
+                throw new IllegalArgumentException(
+                        "Self-referencing simulation dependency");
+            }
+
+            this.simulationDependencies
+                    .computeIfAbsent(afterId,
+                            key -> new java.util.HashSet<>())
+                    .add(beforeId);
+        }
+
+        /**
+         * Returns the prerequisites of a simulated controller.
+         *
+         * @param componentId controller component ID
+         * @return prerequisite component IDs
+         */
+        public java.util.Set<String> getSimulationPrerequisites(
+                String componentId) {
+
+            return java.util.Set.copyOf(
+                    this.simulationDependencies.getOrDefault(
+                            componentId, java.util.Set.of()));
+        }
+
+        /**
+         * Publishes an ESS charging plan for this simulated period.
+         *
+         * @param componentId the publishing controller
+         * @param plan the planned charging strategy
+         */
+        public void setEssChargePlan(
+                String componentId, EssChargePlan plan) {
+            this.essChargePlans.put(
+                    java.util.Objects.requireNonNull(componentId),
+                    java.util.Objects.requireNonNull(plan));
+        }
+
+        /**
+         * Returns the ESS charging plan of the given controller.
+         *
+         * @param componentId the publishing controller
+         * @return the plan, if available
+         */
+        public java.util.Optional<EssChargePlan> getEssChargePlan(
+                String componentId) {
+            return java.util.Optional.ofNullable(
+                    this.essChargePlans.get(componentId));
+        }
+
+
 		private final int production;
 		private final int unmanagedConsumption;
 		private final Map<String, Integer> managedConsumptions;

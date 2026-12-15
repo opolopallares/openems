@@ -1,5 +1,17 @@
 {
     "EVSE_SINGLE": {
+        "TOU_BUDGET": {
+            "TITLE": "PV-Ladestrategie",
+            "OPTIMIZED": "TOU-optimiert",
+            "PRIORITY_SOC": "Speicherpriorität bis",
+            "PRIORITY_INFO": "Ab {{soc}} % SoC wird der verfügbare PV-Überschuss bevorzugt dem Fahrzeug zugeteilt.",
+            "NATIVE_POWER": "Nativer Überschuss",
+            "BATTERY_RESERVED": "Speicherreservierung",
+            "TOU_POWER": "TOU-Ladebudget",
+            "ACTIVE_POWER": "Aktives Überschussbudget",
+            "HANDOVER_POWER": "Übernahmebudget",
+            "INVALID": "TOU-Budget nicht verfügbar. Kein Überschussbudget freigegeben."
+        },
         "HOME": {
             "ACTUAL_MODE": {
                 "LABEL": "Aktiver Modus"

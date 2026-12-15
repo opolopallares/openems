@@ -29,6 +29,11 @@
               <span>Übergabezustand</span><span>{{ live['HandoverState'] ?? '–' }}</span>
               <span>Batteriesperre</span><span>{{ live['EssDischargeBlocked'] == null ? '–' : live['EssDischargeBlocked'] ? 'Aktiv' : 'Inaktiv' }}</span>
               <span>PV-Überschuss</span><span>{{ live['AvailablePvSurplus'] == null ? '–' : live['AvailablePvSurplus'] + ' W' }}</span>
+              @if (evseCluster && useTouBudget) {
+                <span>{{ 'EVSE_SINGLE.TOU_BUDGET.HANDOVER_POWER' | translate }}</span>
+                <span>{{ live['EffectivePvBudget'] == null
+                  ? '–' : live['EffectivePvBudget'] + ' W' }}</span>
+              }
               @if (chargePointComponent?.factoryId === 'Evse.ChargePoint.Zaptec') {
                 <span>Phasenmodus</span><span>{{ live['PhaseMode'] === 1 ? 'Einphasig' : live['PhaseMode'] === 4 ? 'Dreiphasig' : '–' }}</span>
               }
@@ -48,6 +53,88 @@
         </ion-row>
       </ion-grid>
     }
+    @if (evseCluster) {
+      <ion-grid class="ion-padding-horizontal">
+        <ion-row>
+          <ion-col size="12" size-md="6" offset-md="3">
+
+            <h5>{{ 'EVSE_SINGLE.TOU_BUDGET.TITLE' | translate }}</h5>
+
+            <ion-segment
+              [value]="useTouBudget ? 'tou' : 'native'"
+              [disabled]="savingTouBudget"
+              (ionChange)="onTouBudgetChange($event.detail.value)">
+              <ion-segment-button value="native">
+                <ion-label>OpenEMS</ion-label>
+              </ion-segment-button>
+              <ion-segment-button value="tou">
+                <ion-label>{{ 'EVSE_SINGLE.TOU_BUDGET.OPTIMIZED' | translate }}</ion-label>
+              </ion-segment-button>
+            </ion-segment>
+
+            @if (useTouBudget) {
+              <ion-item lines="none">
+                <ion-label>
+                  {{ 'EVSE_SINGLE.TOU_BUDGET.PRIORITY_SOC' | translate }}
+                </ion-label>
+                <strong slot="end">{{ batteryPrioritySoc }} %</strong>
+              </ion-item>
+
+              <ion-range
+                [min]="0" [max]="100" [step]="1"
+                [value]="batteryPrioritySoc"
+                [pin]="true"
+                [pinFormatter]="socPinFormatter"
+                [disabled]="savingTouBudget"
+                (ionChange)="onBatteryPrioritySocChange($event.detail.value)">
+              </ion-range>
+
+              <ion-note>
+                {{ 'EVSE_SINGLE.TOU_BUDGET.PRIORITY_INFO'
+                    | translate: { soc: batteryPrioritySoc } }}
+              </ion-note>
+            }
+
+            <div style="display:grid;grid-template-columns:1fr auto;gap:8px;margin-top:16px">
+              <span>{{ 'EVSE_SINGLE.TOU_BUDGET.NATIVE_POWER' | translate }}</span>
+              <strong>{{ budgetLive['NativeExcessPower'] == null
+                ? '–' : budgetLive['NativeExcessPower'] + ' W' }}</strong>
+
+              <span>{{ 'EVSE_SINGLE.TOU_BUDGET.BATTERY_RESERVED' | translate }}</span>
+              <strong>{{ budgetLive['BatteryReservedPower'] == null
+                ? '–' : budgetLive['BatteryReservedPower'] + ' W' }}</strong>
+
+              <span>{{ 'EVSE_SINGLE.TOU_BUDGET.TOU_POWER' | translate }}</span>
+              <strong>{{ budgetLive['TouExcessPower'] == null
+                ? '–' : budgetLive['TouExcessPower'] + ' W' }}</strong>
+
+              <strong>{{ 'EVSE_SINGLE.TOU_BUDGET.ACTIVE_POWER' | translate }}</strong>
+              <strong>
+                @if (budgetLive['TouBudgetActive'] === true) {
+                  {{ budgetLive['TouBudgetValid'] === false
+                    ? '0 W'
+                    : budgetLive['TouExcessPower'] == null
+                      ? '–' : budgetLive['TouExcessPower'] + ' W' }}
+                } @else if (budgetLive['TouBudgetActive'] === false) {
+                  {{ budgetLive['NativeExcessPower'] == null
+                    ? '–' : budgetLive['NativeExcessPower'] + ' W' }}
+                } @else {
+                  –
+                }
+              </strong>
+            </div>
+
+            @if (useTouBudget && budgetLive['TouBudgetValid'] === false) {
+              <ion-note color="warning">
+                {{ 'EVSE_SINGLE.TOU_BUDGET.INVALID' | translate }}
+              </ion-note>
+            }
+
+          </ion-col>
+        </ion-row>
+      </ion-grid>
+    }
+
     @if (payloadFactory != null) {
       <oe-components-scheduler-one-tasks [payloadFactory]="payloadFactory"></oe-components-scheduler-one-tasks>
     }

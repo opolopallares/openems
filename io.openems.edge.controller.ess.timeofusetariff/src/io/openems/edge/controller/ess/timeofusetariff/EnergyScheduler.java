@@ -60,6 +60,7 @@ import io.openems.edge.energy.api.handler.EnergyScheduleHandler;
 import io.openems.edge.energy.api.handler.EshWithDifferentModes;
 import io.openems.edge.energy.api.handler.Fitness;
 import io.openems.edge.energy.api.simulation.EnergyFlow;
+import io.openems.edge.energy.api.simulation.EssChargePlan;
 import io.openems.edge.energy.api.simulation.GlobalOptimizationContext;
 import io.openems.edge.energy.api.simulation.GlobalOptimizationContext.Period;
 import io.openems.edge.energy.api.simulation.GlobalScheduleContext;
@@ -267,7 +268,12 @@ public class EnergyScheduler {
 					return OptimizationContext.from(goc, targetSocBuffer, manualTargetTime);
 				})
 
-				.setSimulator((_, period, gsc, coc, _, ef, mode, fitness, isFinalRun) -> {
+				.setSimulatorBeforeControllers(
+						(componentId, period, gsc, coc, _, ef, mode, _) -> {
+					publishEssChargePlan(componentId, period, gsc, coc, ef, mode);
+				})
+
+				.setSimulator((componentId, period, gsc, coc, _, ef, mode, fitness, isFinalRun) -> {
 					if (mode == null) {
 						mode = BALANCING;
 					}
@@ -277,8 +283,10 @@ public class EnergyScheduler {
 						ef.setGridLessOrEquals(period.gridBuySoftLimit());
 					}
 
-					if (isFinalRun) {
-						// This is the final run -> post-process mode
+					if (isFinalRun
+							&& ef.getSimulationPrerequisites(componentId).isEmpty()) {
+						// Preserve native post-processing unless another
+						// controller depends on the published ESS strategy.
 						mode = postProcessMode(period, gsc, coc, ef, mode);
 					}
 
@@ -339,6 +347,53 @@ public class EnergyScheduler {
 		case CHARGE_GRID, DISCHARGE_GRID -> 5;
 		default -> 6;
 		};
+	}
+
+	private static void publishEssChargePlan(
+			String componentId,
+			Period period,
+			GlobalScheduleContext gsc,
+			OptimizationContext coc,
+			EnergyFlow.Model ef,
+			StateMachine mode) {
+
+		final StateMachine effectiveMode =
+				mode != null ? mode : BALANCING;
+
+		final int maxChargePower =
+				Math.max(0, gsc.goc.ess().maxChargePower());
+
+		EssChargePlan.Strategy strategy = switch (effectiveMode) {
+		case BALANCING, DELAY_DISCHARGE ->
+			EssChargePlan.Strategy.BALANCING;
+		case DELAY_CHARGE ->
+			EssChargePlan.Strategy.DELAY_CHARGE;
+		case LIMIT_CHARGE ->
+			EssChargePlan.Strategy.LIMIT_CHARGE;
+		default ->
+			EssChargePlan.Strategy.NATIVE;
+		};
+
+		Integer limitChargePower = null;
+
+		if (strategy == EssChargePlan.Strategy.LIMIT_CHARGE) {
+			final Integer limitChargeEnergy =
+					calculateLimitChargeEnergy(period, gsc, coc);
+
+			if (limitChargeEnergy == null) {
+				strategy = EssChargePlan.Strategy.BALANCING;
+			} else {
+				limitChargePower = Math.max(0,
+						period.duration()
+								.convertEnergyToPower(limitChargeEnergy));
+			}
+		}
+
+		ef.setEssChargePlan(componentId,
+				new EssChargePlan(
+						strategy,
+						maxChargePower,
+						limitChargePower));
 	}
 
 	private static void simulateMode(Period period, GlobalScheduleContext gsc, OptimizationContext coc,

@@ -16,6 +16,7 @@ import io.openems.edge.controller.evse.single.EvseSingleState;
 import io.openems.edge.common.sum.Sum;
 import io.openems.edge.common.type.Phase.SingleOrAllPhase;
 import io.openems.edge.controller.api.Controller;
+import io.openems.edge.controller.evse.cluster.ControllerEvseCluster;
 import io.openems.edge.controller.evse.single.ControllerEvseSingle;
 import io.openems.edge.controller.evse.single.Mode;
 import io.openems.edge.ess.api.ManagedSymmetricEss;
@@ -221,6 +222,55 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
   }
  }
 
+ Integer resolveEffectivePvBudget(Integer nativeSurplus) {
+  try {
+   OpenemsComponent component =
+       this.componentManager.getComponent(this.config.cluster_id());
+
+   if (!(component instanceof ControllerEvseCluster cluster)) {
+    return nativeSurplus;
+   }
+
+   if (!cluster.isEnabled()) {
+    return null;
+   }
+
+   var active = cluster.channel(
+       ControllerEvseCluster.ChannelId.TOU_BUDGET_ACTIVE)
+       .value().get();
+
+   if (Boolean.FALSE.equals(active)) {
+    return nativeSurplus;
+   }
+
+   if (!Boolean.TRUE.equals(active)) {
+    return null;
+   }
+
+   var valid = cluster.channel(
+       ControllerEvseCluster.ChannelId.TOU_BUDGET_VALID)
+       .value().get();
+
+   if (!Boolean.TRUE.equals(valid)) {
+    return null;
+   }
+
+   var budget = cluster.channel(
+       ControllerEvseCluster.ChannelId.TOU_EXCESS_POWER)
+       .value().get();
+
+   if (!(budget instanceof Integer watts) || watts < 0) {
+    return null;
+   }
+
+   return watts;
+
+  } catch (OpenemsNamedException e) {
+   // Preserve compatibility with configurations without an EVSE cluster.
+   return nativeSurplus;
+  }
+ }
+
  private boolean observeSchedule() {
   String start=null;
   Integer power=null;
@@ -387,6 +437,10 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
    Integer battery=ess instanceof HybridEss h?h.getDcDischargePower().get():ess.getActivePower().get();
    Integer surplus=power==null||grid==null||battery==null?null:power-grid-battery;
    publish(ControllerEvseHandover.ChannelId.AVAILABLE_PV_SURPLUS,surplus);
+
+   Integer effectivePvBudget=this.resolveEffectivePvBudget(surplus);
+   publish(ControllerEvseHandover.ChannelId.EFFECTIVE_PV_BUDGET,
+       effectivePvBudget);
    var params=evse.getParams();
    Mode base=params.mode();
    String actual=evse.channel(ControllerEvseSingle.ChannelId.ACTUAL_MODE).value().asOptionString();
@@ -398,8 +452,11 @@ public class ControllerEvseHandoverImpl extends AbstractOpenemsComponent impleme
    boolean measuredCharging=power!=null && power>config.chargingThreshold();
    boolean connected=params.combinedAbilities().chargePointAbilities().isEvConnected();
    boolean externalCharging=measuredCharging || (healthy && connected && "charging".equalsIgnoreCase(charging));
-   boolean high=surplus!=null&&surplus>=config.takeoverPower()&&!externalCharging&&connected;
-   boolean low=surplus==null||surplus<config.releasePower();
+   boolean high=effectivePvBudget!=null
+       && effectivePvBudget>=config.takeoverPower()
+       && !externalCharging && connected;
+   boolean low=effectivePvBudget==null
+       || effectivePvBudget<config.releasePower();
    highSince=high?(highSince<0?now:highSince):-1;
    lowSince=low?(lowSince<0?now:lowSince):-1;
    boolean hybrid=config.mode()==OwnershipMode.HYBRID;

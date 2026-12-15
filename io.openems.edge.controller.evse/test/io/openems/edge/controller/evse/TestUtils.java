@@ -11,6 +11,7 @@ import java.util.function.Consumer;
 import io.openems.common.exceptions.OpenemsRuntimeException;
 import io.openems.common.jscalendar.JSCalendar;
 import io.openems.common.test.TimeLeapClock;
+import io.openems.edge.common.component.OpenemsComponent;
 import io.openems.edge.common.sum.DummySum;
 import io.openems.edge.common.test.DummyComponentManager;
 import io.openems.edge.common.userevent.StoredUserEvent;
@@ -57,6 +58,21 @@ public class TestUtils {
 			Consumer<io.openems.edge.controller.evse.cluster.MyConfig.Builder> clusterConfig,
 			Consumer<io.openems.edge.controller.evse.single.MyConfig.Builder>... singleConfigs) throws Exception {
 
+        return generateClusterSut(
+                new DummySum(),
+                new OpenemsComponent[0],
+                clusterConfig,
+                singleConfigs);
+    }
+
+    @SafeVarargs
+    public static ClusterSut generateClusterSut(
+            DummySum sum,
+            OpenemsComponent[] additionalComponents,
+            Consumer<io.openems.edge.controller.evse.cluster.MyConfig.Builder> clusterConfig,
+            Consumer<io.openems.edge.controller.evse.single.MyConfig.Builder>... singleConfigs)
+            throws Exception {
+
 		final var clock = createDummyClock();
 		final var singleConfigCounter = new AtomicInteger(0);
 		final var singleSuts = stream(singleConfigs) //
@@ -69,10 +85,15 @@ public class TestUtils {
 				.setLogVerbosity(io.openems.edge.controller.evse.cluster.LogVerbosity.NONE);
 		clusterConfig.accept(myConfig);
 
+        final var componentManager = new DummyComponentManager(clock);
+        for (var component : additionalComponents) {
+            componentManager.addComponent(component);
+        }
+
 		final var ctrlCluster = new ControllerEvseClusterImpl();
 		final var test = new ControllerTest(ctrlCluster) //
-				.addReference("sum", new DummySum()) //
-				.addReference("componentManager", new DummyComponentManager(clock)) //
+				.addReference("sum", sum) //
+				.addReference("componentManager", componentManager) //
 				.addReference("ctrls", stream(singleSuts) //
 						.map(SingleSut::ctrlSingle) //
 						.toList()); //

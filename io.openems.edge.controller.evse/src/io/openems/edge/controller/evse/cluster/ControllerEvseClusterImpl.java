@@ -33,9 +33,13 @@ import io.openems.edge.common.sum.Sum;
 import io.openems.edge.common.userevent.schedule.Schedule;
 import io.openems.edge.common.userevent.schedule.ScheduleEditor;
 import io.openems.edge.controller.api.Controller;
+import io.openems.edge.controller.ess.timeofusetariff.StateMachine;
+import io.openems.edge.controller.ess.timeofusetariff.TimeOfUseTariffController;
 import io.openems.edge.controller.evse.cluster.jsonrpc.GetSchedule;
 import io.openems.edge.controller.evse.cluster.powerdistribute.EvsePowerDistributionManager;
 import io.openems.edge.controller.evse.cluster.powerdistribute.RunParams;
+import io.openems.edge.controller.evse.cluster.powerdistribute.TouExcessPowerSupplier;
+import io.openems.edge.controller.evse.cluster.powerdistribute.TouExcessPowerSupplier.BatteryStrategy;
 import io.openems.edge.controller.evse.cluster.powerdistribute.ramp.LimitIncreaseByPercentageRamp;
 import io.openems.edge.controller.evse.cluster.powerdistribute.ramp.PowerDistributionRamp;
 import io.openems.edge.controller.evse.scheduler.EvseEnergyScheduler;
@@ -50,6 +54,7 @@ import io.openems.edge.energy.api.handler.DifferentModes.Modes.JointModes.JointM
 import io.openems.edge.energy.api.handler.DifferentModes.Period;
 import io.openems.edge.energy.api.handler.EnergyScheduleHandler;
 import io.openems.edge.energy.api.handler.EshWithDifferentModes;
+import io.openems.edge.ess.api.ManagedSymmetricEss;
 
 @Designate(ocd = Config.class, factory = true)
 @Component(//
@@ -62,6 +67,8 @@ public class ControllerEvseClusterImpl extends AbstractOpenemsComponent
 		implements OpenemsComponent, ControllerEvseCluster, Controller, ComponentJsonApi, EnergySchedulable {
 
 	public static final String COMPONENT_NAME = "Evse.Controller.Cluster";
+
+    private static final int LIMIT_CHARGE_HEADROOM = 100;
 
 	@Reference
 	private ComponentManager componentManager;
@@ -129,7 +136,10 @@ public class ControllerEvseClusterImpl extends AbstractOpenemsComponent
 										.collect(ImmutableMap.toImmutableMap(//
 												OpenemsComponent::id, //
 												ControllerEvseSingle::getParams)) //
-								: ImmutableMap.of()));
+								: ImmutableMap.of(), //
+						this.config.useTouBudget(), //
+						this.config.touController_id(), //
+						this.config.batteryPrioritySoc()));
 	}
 
 	@Override
@@ -156,9 +166,114 @@ public class ControllerEvseClusterImpl extends AbstractOpenemsComponent
 
 		var distributionManager = new EvsePowerDistributionManager(params.build(), this.config.distributionStrategy(),
 				this.powerDistributionRamp, this.config.logVerbosity(),
-				new EvsePowerDistributionManager.SumExcessPowerSupplier(this.sum), this.componentManager.getClock());
+				this.createExcessPowerSupplier(), this.componentManager.getClock());
 		distributionManager.runAndApply(this.ctrls);
 	}
+
+    EvsePowerDistributionManager.ExcessPowerSupplier createExcessPowerSupplier() {
+        final boolean useTouBudget = this.config.useTouBudget();
+
+        final var nativeSupplier =
+                new EvsePowerDistributionManager.SumExcessPowerSupplier(this.sum);
+
+        final var touSupplier =
+                this.createTouExcessPowerSupplier();
+
+        return totalEvseChargePower -> {
+            final int nativeBudget =
+                    nativeSupplier.getTotalExcessPower(totalEvseChargePower);
+
+            final var touBudget =
+                    touSupplier.calculateBudget(totalEvseChargePower);
+
+            this.channel(ControllerEvseCluster.ChannelId.NATIVE_EXCESS_POWER)
+                    .setNextValue(nativeBudget);
+
+            this.channel(ControllerEvseCluster.ChannelId.TOU_EXCESS_POWER)
+                    .setNextValue(touBudget.valid()
+                            ? touBudget.touExcessPower() : null);
+
+            this.channel(ControllerEvseCluster.ChannelId.BATTERY_RESERVED_POWER)
+                    .setNextValue(touBudget.valid()
+                            ? touBudget.batteryReservedPower() : null);
+
+            this.channel(ControllerEvseCluster.ChannelId.TOU_BUDGET_VALID)
+                    .setNextValue(touBudget.valid());
+
+            this.channel(ControllerEvseCluster.ChannelId.TOU_BUDGET_ACTIVE)
+                    .setNextValue(useTouBudget);
+
+            return useTouBudget
+                    ? touBudget.touExcessPower()
+                    : nativeBudget;
+        };
+    }
+
+    private TouExcessPowerSupplier createTouExcessPowerSupplier() {
+        final Integer gridActivePower =
+                this.sum.getGridActivePower().get();
+        final Integer essDischargePower =
+                this.sum.getEssDischargePower().get();
+
+        BatteryStrategy strategy = null;
+        Integer allowedChargePower = null;
+        Integer limitChargePower = null;
+        Integer batterySoc = null;
+
+        try {
+            final TimeOfUseTariffController tou =
+                    this.componentManager.getComponent(
+                            this.config.touController_id());
+
+            final ManagedSymmetricEss ess =
+                    this.componentManager.getComponent(
+                            this.config.ess_id());
+
+            if (tou.isEnabled() && ess.isEnabled()
+                    && tou.getScheduledStateChannel().value().isDefined()) {
+
+                final StateMachine state = tou.getScheduledState();
+
+                strategy = switch (state) {
+                case BALANCING, DELAY_DISCHARGE ->
+                    BatteryStrategy.BALANCING;
+
+                case DELAY_CHARGE ->
+                    BatteryStrategy.DELAY_CHARGE;
+
+                case LIMIT_CHARGE ->
+                    BatteryStrategy.LIMIT_CHARGE;
+
+                default ->
+                    BatteryStrategy.NATIVE;
+                };
+
+                allowedChargePower =
+                        ess.getAllowedChargePower().get();
+
+                limitChargePower =
+                        tou.getLimitChargePower().get();
+
+                batterySoc =
+                        ess.getSoc().get();
+            }
+
+        } catch (OpenemsNamedException | ClassCastException e) {
+            // Missing or incompatible components:
+            // fail closed for TOU-based surplus allocation.
+            strategy = null;
+        }
+
+        return new TouExcessPowerSupplier(
+                gridActivePower,
+                essDischargePower,
+                strategy,
+                allowedChargePower,
+                limitChargePower,
+                batterySoc,
+                this.config.batteryPrioritySoc(),
+                LIMIT_CHARGE_HEADROOM);
+    }
 
 	private RunParams runEvent(Params params, JointMode<Mode> eshModes, int chargedWhSinceLastCycle) {
 		var activeEvent = params.userEvents().getActiveEvent();

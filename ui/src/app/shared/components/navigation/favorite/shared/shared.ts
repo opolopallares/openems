@@ -1,4 +1,5 @@
 import { TranslateService } from "@ngx-translate/core";
+import { environment } from "src/environments";
 import { EnergyJourneyShared } from "src/app/edge/settings/energy-journey/shared/shared";
 import { Edge, EdgeConfig } from "src/app/shared/shared";
 import { ArrayUtils } from "src/app/shared/utils/array/array.utils";
@@ -80,8 +81,17 @@ export namespace SharedFavorite {
         }
         const consumptionChildren = SharedBottomNavigationBar.getConsumptionChildren(config, edge, translate);
 
+        const localTouFavorites =
+            environment.backend !== "OpenEMS Backend"
+                ? config
+                    .getComponentsByFactory("Controller.Ess.Time-Of-Use-Tariff")
+                    .filter((component) => component.isEnabled === true)
+                    .map((component) => component.id)
+                : [];
+
         return [
             EnergyJourneyShared.historyNavigationTree(translate).id,
+            ...localTouFavorites,
             ...consumptionChildren
                 .filter((el) => StringUtils.isNotInArr(el.id, edge?.getFavoritesFromSettings()?.excludes ?? []))
                 .map((el) => el.id),

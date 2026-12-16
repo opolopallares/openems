@@ -188,6 +188,350 @@ class EvseChargePointZaptecImplTest {
     }
 
     @Test
+    void testServiceBusChargeEndReconciliation() throws Exception {
+
+        final var clock = createDummyClock();
+
+        final var http = DummyBridgeHttpBundle.of(
+                DummyBridgeHttpFactory.dummyBridgeHttpExecutor(
+                        clock, false));
+
+        final var zaptec = new SimulatedZaptec();
+        zaptec.register(http);
+
+        final var sut = new AmqpTestChargePoint();
+
+        final var test = new ComponentTest(sut)
+                .addReference("componentManager",
+                        new DummyComponentManager(clock))
+                .addReference("httpBridgeFactory", http.factory())
+                .activate(MyConfig.create()
+                        .setId("evseChargePoint0")
+                        .setUsername("test-user")
+                        .setPassword("test-password")
+                        .setChargerId("test-charger")
+                        .setInstallationId("test-installation")
+                        .setReadOnly(false)
+                        .setStartWithExternalControl(true)
+                        .setPhaseSwitchEnabled(true)
+                        .setMaxCurrent(16)
+                        .setEnableServiceBus(true)
+                        .setServiceBusHost("test.invalid")
+                        .setServiceBusTopic("test-topic")
+                        .setServiceBusSubscription("default")
+                        .setServiceBusUsername("test-user")
+                        .setServiceBusPassword("test-password")
+                        .build());
+
+        final java.util.function.IntConsumer advance = seconds -> {
+            clock.leap(seconds, ChronoUnit.SECONDS);
+
+            sut.handleEvent(new Event(
+                    EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                    java.util.Map.of()));
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+        };
+
+        try {
+            advance.accept(301);
+            test.next(new TestCase());
+
+            sut.bus.connect();
+
+            advance.accept(10);
+            test.next(new TestCase());
+
+            advance.accept(10);
+            test.next(new TestCase());
+
+            assertTrue(sut.isRestCommunicationHealthy());
+
+            final long baseline = countChargerGets(zaptec);
+            final long installationBaseline =
+                    countInstallationGets(zaptec);
+
+            // Charging with valid AMQP measurements.
+            sut.bus.emit(710, "3", "2026-12-08T12:10:00Z");
+            sut.bus.emit(513, "3000", "2026-12-08T12:10:01Z");
+            sut.bus.emit(507, "4.3", "2026-12-08T12:10:01Z");
+            sut.bus.emit(508, "4.3", "2026-12-08T12:10:01Z");
+            sut.bus.emit(509, "4.3", "2026-12-08T12:10:01Z");
+
+            advance.accept(10);
+            test.next(new TestCase());
+
+            assertEquals(3000,
+                    sut.getActivePower().getOrError());
+
+            assertEquals(4300, sut.getCurrentL1().getOrError());
+            assertEquals(4300, sut.getCurrentL2().getOrError());
+            assertEquals(4300, sut.getCurrentL3().getOrError());
+
+            assertEquals(baseline, countChargerGets(zaptec));
+
+            // REST still contains the previous power measurement.
+            var states = com.google.gson.JsonParser
+                    .parseString(CHARGER_STATE)
+                    .getAsJsonArray();
+
+            for (var element : states) {
+                var state = element.getAsJsonObject();
+                switch (state.get("StateId").getAsInt()) {
+                    case 710 -> {
+                        state.addProperty("ValueAsString", "2");
+                        state.addProperty("Timestamp",
+                                "2026-12-08T12:10:02Z");
+                    }
+                    case 513 -> {
+                        state.addProperty("ValueAsString", "3000");
+                        state.addProperty("Timestamp",
+                                "2026-12-08T12:10:01Z");
+                    }
+                    default -> {
+                    }
+                }
+            }
+
+            zaptec.chargerState = states.toString();
+
+            // Charging stops, but AMQP sends no zero-power event.
+            sut.bus.emit(710, "2", "2026-12-08T12:10:02Z");
+
+            advance.accept(1);
+            test.next(new TestCase());
+
+            assertEquals(0, sut.getActivePower().getOrError());
+
+            assertEquals(0, sut.getCurrentL1().getOrError());
+            assertEquals(0, sut.getCurrentL2().getOrError());
+            assertEquals(0, sut.getCurrentL3().getOrError());
+
+            assertEquals(baseline, countChargerGets(zaptec));
+
+            // No REST refresh before the ten-second deadline.
+            advance.accept(8);
+            test.next(new TestCase());
+
+            assertEquals(baseline, countChargerGets(zaptec));
+
+            // Delayed reconciliation.
+            advance.accept(1);
+            test.next(new TestCase());
+
+            assertEquals(baseline + 1,
+                    countChargerGets(zaptec));
+
+            // The old REST measurement must not revive charge power.
+            advance.accept(10);
+            test.next(new TestCase());
+
+            assertEquals(0, sut.getActivePower().getOrError());
+
+            // Late AMQP measurement predating the charging stop.
+            sut.bus.emit(513, "2900", "2026-12-08T12:10:01.500Z");
+
+            advance.accept(10);
+            test.next(new TestCase());
+
+            assertEquals(0, sut.getActivePower().getOrError());
+
+            // Stable idle operation without repeated REST polling.
+            for (int i = 0; i < 6; i++) {
+                advance.accept(10);
+                test.next(new TestCase());
+
+                assertEquals(0,
+                        sut.getActivePower().getOrError());
+            }
+
+            assertEquals(baseline + 1,
+                    countChargerGets(zaptec));
+
+            // A newer contradictory measurement requires
+            // another delayed REST reconciliation.
+            sut.bus.emit(513, "1500",
+                    "2026-12-08T12:10:03Z");
+
+            advance.accept(1);
+            test.next(new TestCase());
+
+            assertEquals(baseline + 1,
+                    countChargerGets(zaptec));
+
+            // A duplicate must not postpone the deadline.
+            sut.bus.emit(513, "1500",
+                    "2026-12-08T12:10:03Z");
+
+            advance.accept(8);
+            test.next(new TestCase());
+
+            assertEquals(baseline + 1,
+                    countChargerGets(zaptec));
+
+            // REST now provides a newer zero-power measurement.
+            for (var element : states) {
+                var state = element.getAsJsonObject();
+
+                if (state.get("StateId").getAsInt() == 513) {
+                    state.addProperty("ValueAsString", "0");
+                    state.addProperty("Timestamp",
+                            "2026-12-08T12:10:04Z");
+                }
+            }
+
+            zaptec.chargerState = states.toString();
+
+            advance.accept(1);
+            test.next(new TestCase());
+
+            assertEquals(baseline + 2,
+                    countChargerGets(zaptec));
+
+            advance.accept(10);
+            test.next(new TestCase());
+
+            assertEquals(0,
+                    sut.getActivePower().getOrError());
+
+            // Replaying the contradictory observation must
+            // neither revive power nor request another GET.
+            sut.bus.emit(513, "1500",
+                    "2026-12-08T12:10:03Z");
+
+            for (int i = 0; i < 6; i++) {
+                advance.accept(10);
+                test.next(new TestCase());
+
+                assertEquals(0,
+                        sut.getActivePower().getOrError());
+            }
+
+            assertEquals(baseline + 2,
+                    countChargerGets(zaptec));
+
+            assertEquals(installationBaseline,
+                    countInstallationGets(zaptec));
+
+            // Charging resumes before the delayed refresh.
+            final long restartBaseline =
+                    countChargerGets(zaptec);
+
+            sut.bus.emit(710, "3",
+                    "2026-12-08T12:11:00Z");
+            sut.bus.emit(513, "3000",
+                    "2026-12-08T12:11:01Z");
+
+            advance.accept(10);
+            test.next(new TestCase());
+
+            assertEquals(3000,
+                    sut.getActivePower().getOrError());
+
+            sut.bus.emit(710, "2",
+                    "2026-12-08T12:11:02Z");
+
+            advance.accept(5);
+            test.next(new TestCase());
+
+            assertEquals(0,
+                    sut.getActivePower().getOrError());
+
+            assertEquals(restartBaseline,
+                    countChargerGets(zaptec));
+
+            sut.bus.emit(710, "3",
+                    "2026-12-08T12:11:03Z");
+
+            advance.accept(1);
+            test.next(new TestCase());
+
+            // Old measurements from the previous charging
+            // period must not become visible again.
+            assertEquals(0,
+                    sut.getActivePower().getOrError());
+
+            assertEquals(0, sut.getCurrentL1().getOrError());
+            assertEquals(0, sut.getCurrentL2().getOrError());
+            assertEquals(0, sut.getCurrentL3().getOrError());
+
+            sut.bus.emit(513, "2500",
+                    "2026-12-08T12:11:04Z");
+
+            sut.bus.emit(507, "10.8",
+                    "2026-12-08T12:11:04Z");
+
+            advance.accept(10);
+            test.next(new TestCase());
+
+            assertEquals(2500,
+                    sut.getActivePower().getOrError());
+
+            assertEquals(10800, sut.getCurrentL1().getOrError());
+            assertEquals(0, sut.getCurrentL2().getOrError());
+            assertEquals(0, sut.getCurrentL3().getOrError());
+
+            assertEquals(restartBaseline,
+                    countChargerGets(zaptec),
+                    "Charge restart must cancel delayed refresh");
+
+            // Reconnect replaces a pending delayed refresh.
+            sut.bus.emit(710, "2",
+                    "2026-12-08T12:11:05Z");
+
+            advance.accept(1);
+            test.next(new TestCase());
+
+            assertEquals(0,
+                    sut.getActivePower().getOrError());
+
+            sut.bus.disconnect();
+
+            advance.accept(10);
+            test.next(new TestCase());
+
+            assertTrue(countChargerGets(zaptec)
+                    > restartBaseline);
+
+            sut.bus.connect();
+
+            advance.accept(10);
+            test.next(new TestCase());
+
+            advance.accept(10);
+            test.next(new TestCase());
+
+            assertTrue(sut.isRestCommunicationHealthy());
+
+            final long reconnectBaseline =
+                    countChargerGets(zaptec);
+
+            for (int i = 0; i < 6; i++) {
+                advance.accept(10);
+                test.next(new TestCase());
+
+                assertEquals(0,
+                        sut.getActivePower().getOrError());
+            }
+
+            assertEquals(reconnectBaseline,
+                    countChargerGets(zaptec),
+                    "Unexpected polling after reconnect");
+
+
+
+            assertTrue(sut.isRestCommunicationHealthy());
+            assertTrue(zaptec.writes.isEmpty());
+            assertTrue(zaptec.chargerWrites.isEmpty());
+
+        } finally {
+            sut.deactivate();
+        }
+    }
+
+    @Test
     void testServiceBusPollingLifecycle() throws Exception {
 
         final var clock = createDummyClock();

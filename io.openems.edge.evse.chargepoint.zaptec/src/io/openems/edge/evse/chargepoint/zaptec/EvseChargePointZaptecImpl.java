@@ -358,6 +358,7 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
             return;
         }
 
+        this.chargeEndRefreshDueAt = 0L;
         this.observationCache.clear();
         this.synchronizedConnectionGeneration = -1L;
         this.synchronizationRevision++;
@@ -410,6 +411,7 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
     private synchronized void invalidateServiceBusSynchronization(
             int stateId) {
 
+        this.chargeEndRefreshDueAt = 0L;
         this.synchronizedConnectionGeneration = -1L;
         this.synchronizationRevision++;
         this.observationCache.clear();
@@ -453,6 +455,9 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
             return;
         }
 
+        var previous = this.observationCache.snapshot()
+                .get(observation.stateId());
+
         this.observationCache.update(
                 new ZaptecObservationCache.Observation(
                         observation.stateId(),
@@ -460,9 +465,56 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                         observation.timestamp(),
                         this.componentManager.getClock().instant(),
                         ZaptecObservationCache.Source.AMQP));
+
+        var accepted = this.observationCache.snapshot()
+                .get(observation.stateId());
+
+        if (accepted == null || accepted.equals(previous)) {
+            return;
+        }
+
+        if (isChargingMeasurement(accepted.stateId())) {
+            var state = this.observationCache.snapshot().get(710);
+
+            if (isNonChargingObservation(state)
+                    && accepted.timestamp().isAfter(state.timestamp())
+                    && isPositiveChargingMeasurement(accepted)
+                    && this.chargeEndRefreshDueAt == 0L) {
+
+                this.chargeEndRefreshDueAt =
+                        this.componentManager.getClock().millis()
+                        + CHARGE_END_REFRESH_DELAY_MS;
+
+                LOG.debug(
+                        "Zaptec contradictory charging measurement {}; "
+                        + "delayed REST refresh scheduled",
+                        accepted.stateId());
+            }
+        }
+
+        if (observation.stateId() == 710
+                && "3".equals(accepted.value())) {
+            this.chargeEndRefreshDueAt = 0L;
+        }
+
+        if (observation.stateId() == 710
+                && isNonChargingObservation(accepted)
+                && (previous == null
+                        || !previous.value().equals(accepted.value()))) {
+
+            this.chargeEndRefreshDueAt =
+                    this.componentManager.getClock().millis()
+                    + CHARGE_END_REFRESH_DELAY_MS;
+
+            LOG.debug(
+                    "Zaptec charger REST refresh scheduled "
+                    + "after non-charging state transition");
+        }
     }
 
     private synchronized void stopServiceBus() {
+        this.chargeEndRefreshDueAt = 0L;
+        this.lastChargeEndTimestamp = null;
         this.serviceBusGeneration = null;
         this.synchronizationRevision++;
         this.synchronizedConnectionGeneration = -1L;
@@ -566,20 +618,9 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
 
         this.pollInstallationIfDue(now);
 
-        if (!this.isChargerRestPollRequired()) {
+        if (!this.tryBeginChargerRestPoll(now)) {
             return;
         }
-
-        if (this.requestPending
-                || now - this.lastPoll
-                        < this.config.pollingIntervalSeconds()
-                                * 1000L) {
-            return;
-        }
-
-        this.requestPending = true;
-        this.chargerRestPollRequested = false;
-        this.lastPoll = now;
 
         final long pollSynchronizationRevision =
                 this.synchronizationRevision;
@@ -777,7 +818,45 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
 
     private volatile boolean chargerRestPollRequested;
 
+    private static final long CHARGE_END_REFRESH_DELAY_MS = 10_000L;
+
+    private long chargeEndRefreshDueAt = 0L;
+
+    /**
+     * Atomically check and consume a charger REST polling request.
+     * Requests arriving after this reservation remain pending.
+     */
+    private synchronized boolean tryBeginChargerRestPoll(long now) {
+        if (!this.isChargerRestPollRequired()) {
+            return false;
+        }
+
+        if (this.requestPending
+                || now - this.lastPoll
+                        < this.config.pollingIntervalSeconds()
+                                * 1000L) {
+            return false;
+        }
+
+        this.requestPending = true;
+        this.chargerRestPollRequested = false;
+        this.lastPoll = now;
+
+        return true;
+    }
+
     private synchronized boolean isChargerRestPollRequired() {
+        if (this.chargeEndRefreshDueAt > 0
+                && this.componentManager.getClock().millis()
+                        >= this.chargeEndRefreshDueAt) {
+
+            this.chargeEndRefreshDueAt = 0L;
+            this.chargerRestPollRequested = true;
+
+            LOG.debug(
+                    "Zaptec delayed charger REST refresh is due");
+        }
+
         if (this.getTelemetryMode() != TelemetryMode.AMQP_ACTIVE) {
             return true;
         }
@@ -1355,19 +1434,96 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
      * Publish merged telemetry only after synchronization.
      * Control confirmations remain exclusively REST-based.
      */
+    private static boolean isPositiveChargingMeasurement(
+            ZaptecObservationCache.Observation observation) {
+        try {
+            double value = Double.parseDouble(observation.value());
+
+            if (!Double.isFinite(value)) {
+                return false;
+            }
+
+            return observation.stateId() == 513
+                    ? value > 10.0
+                    : value > 0.1;
+
+        } catch (NumberFormatException e) {
+            return false;
+        }
+    }
+
+    private static boolean isChargingMeasurement(int stateId) {
+        return stateId == 507
+                || stateId == 508
+                || stateId == 509
+                || stateId == 513;
+    }
+
+    private static boolean isNonChargingObservation(
+            ZaptecObservationCache.Observation observation) {
+        return observation != null
+                && observation.stateId() == 710
+                && ("1".equals(observation.value())
+                        || "2".equals(observation.value()));
+    }
+
+    private Instant lastChargeEndTimestamp = null;
+
+    private void updateChargeEndTimestamp(
+            ZaptecObservationCache.Observation state) {
+
+        if (isNonChargingObservation(state)
+                && (this.lastChargeEndTimestamp == null
+                    || state.timestamp().isAfter(
+                            this.lastChargeEndTimestamp))) {
+
+            this.lastChargeEndTimestamp = state.timestamp();
+        }
+    }
+
+    private void applyProjectedChargingMeasurement(
+            int stateId,
+            ZaptecObservationCache.Observation measurement) {
+
+        if (this.lastChargeEndTimestamp != null
+                && (measurement == null
+                    || !measurement.timestamp().isAfter(
+                            this.lastChargeEndTimestamp))) {
+
+            this.applyTelemetry(stateId, "0");
+            return;
+        }
+
+        if (measurement != null) {
+            this.applyTelemetry(stateId, measurement.value());
+        }
+    }
+
     private synchronized void applyServiceBusTelemetry() {
         if (this.getTelemetryMode() != TelemetryMode.AMQP_ACTIVE) {
             return;
         }
 
         var snapshot = this.observationCache.snapshot();
+        var chargerStateObservation = snapshot.get(710);
+
+        this.updateChargeEndTimestamp(chargerStateObservation);
 
         for (var observation : snapshot.values()) {
-            this.applyTelemetry(
-                    observation.stateId(),
-                    observation.value());
-
             this.applyLiveControlObservation(observation);
+        }
+
+        for (var observation : snapshot.values()) {
+            if (!isChargingMeasurement(observation.stateId())) {
+                this.applyTelemetry(
+                        observation.stateId(),
+                        observation.value());
+            }
+        }
+
+        for (int stateId : new int[] {507, 508, 509, 513}) {
+            this.applyProjectedChargingMeasurement(
+                    stateId, snapshot.get(stateId));
         }
     }
 
@@ -1456,7 +1612,15 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
 
     private void applyRestTelemetry(int stateId, String value) {
         if (this.getTelemetryMode() == TelemetryMode.AMQP_ACTIVE) {
-            var latest = this.observationCache.snapshot().get(stateId);
+            var snapshot = this.observationCache.snapshot();
+            var latest = snapshot.get(stateId);
+
+            if (isChargingMeasurement(stateId)) {
+                this.updateChargeEndTimestamp(snapshot.get(710));
+                this.applyProjectedChargingMeasurement(
+                        stateId, latest);
+                return;
+            }
 
             if (latest != null) {
                 this.applyTelemetry(stateId, latest.value());

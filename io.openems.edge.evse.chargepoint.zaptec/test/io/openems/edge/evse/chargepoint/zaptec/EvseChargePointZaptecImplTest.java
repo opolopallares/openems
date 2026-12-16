@@ -57,7 +57,8 @@ class EvseChargePointZaptecImplTest {
                 },
                 {
                     "StateId": 718,
-                    "ValueAsString": "0"
+                    "ValueAsString": "0",
+                    "Timestamp": "2026-12-08T12:00:00"
                 },
                 {
                     "StateId": 513,
@@ -65,6 +66,389 @@ class EvseChargePointZaptecImplTest {
                 }
             ]
             """;
+
+
+    private static final class SimulatedServiceBus
+            extends ZaptecServiceBusClient {
+
+        private Status simulatedStatus = Status.DISABLED;
+        private long generation;
+        private long messages;
+
+        private final java.util.function.Consumer<
+                ZaptecMessageDecoder.Observation> consumer;
+
+        SimulatedServiceBus(
+                Credentials credentials,
+                String chargerId,
+                java.util.function.Consumer<
+                        ZaptecMessageDecoder.Observation> consumer) {
+
+            super(credentials, chargerId, consumer);
+            this.consumer = consumer;
+        }
+
+        @Override
+        synchronized void start() {
+            this.simulatedStatus = Status.CONNECTING;
+        }
+
+        void connect() {
+            this.generation++;
+            this.simulatedStatus = Status.CONNECTED;
+        }
+
+        void disconnect() {
+            this.simulatedStatus = Status.RECONNECTING;
+        }
+
+        @Override
+        Status getStatus() {
+            return this.simulatedStatus;
+        }
+
+        @Override
+        long getConnectionGeneration() {
+            return this.generation;
+        }
+
+        @Override
+        long getReceivedMessages() {
+            return this.messages;
+        }
+
+        void emit(int stateId, String value, String timestamp) {
+            if (this.simulatedStatus != Status.CONNECTED) {
+                throw new IllegalStateException(
+                        "Simulated Service Bus not connected");
+            }
+
+            this.consumer.accept(
+                    new ZaptecMessageDecoder.Observation(
+                            "test-device",
+                            4,
+                            "test-charger",
+                            stateId,
+                            java.time.Instant.parse(timestamp),
+                            value));
+
+            this.messages++;
+        }
+
+        @Override
+        public synchronized void close() {
+            this.simulatedStatus = Status.STOPPED;
+        }
+    }
+
+    private static final class AmqpTestChargePoint
+            extends EvseChargePointZaptecImpl {
+
+        SimulatedServiceBus bus;
+
+        @Override
+        void activate(
+                org.osgi.service.component.ComponentContext context,
+                Config config) {
+            super.activate(context, config);
+        }
+
+        @Override
+        protected void deactivate() {
+            super.deactivate();
+        }
+
+        @Override
+        ZaptecServiceBusClient createServiceBusClient(
+                ZaptecServiceBusClient.Credentials credentials,
+                String chargerId,
+                java.util.function.Consumer<
+                        ZaptecMessageDecoder.Observation> consumer) {
+
+            this.bus = new SimulatedServiceBus(
+                    credentials, chargerId, consumer);
+
+            return this.bus;
+        }
+    }
+
+
+    private static long countChargerGets(SimulatedZaptec zaptec) {
+        return zaptec.requests.stream()
+                .filter(url -> url.equals(
+                        BASE + "/api/chargers/test-charger/state"))
+                .count();
+    }
+
+    private static long countInstallationGets(SimulatedZaptec zaptec) {
+        return zaptec.requests.stream()
+                .filter(url -> url.equals(
+                        BASE + "/api/installation/test-installation"))
+                .count();
+    }
+
+    @Test
+    void testServiceBusPollingLifecycle() throws Exception {
+
+        final var clock = createDummyClock();
+
+        final var http = DummyBridgeHttpBundle.of(
+                DummyBridgeHttpFactory.dummyBridgeHttpExecutor(
+                        clock, false));
+
+        final var zaptec = new SimulatedZaptec();
+        zaptec.register(http);
+
+        final var sut = new AmqpTestChargePoint();
+
+        final var test = new ComponentTest(sut)
+                .addReference("componentManager",
+                        new DummyComponentManager(clock))
+                .addReference("httpBridgeFactory", http.factory())
+                .activate(MyConfig.create()
+                        .setId("evseChargePoint0")
+                        .setUsername("test-user")
+                        .setPassword("test-password")
+                        .setChargerId("test-charger")
+                        .setInstallationId("test-installation")
+                        .setReadOnly(false)
+                        .setStartWithExternalControl(true)
+                        .setPhaseSwitchEnabled(true)
+                        .setMaxCurrent(16)
+                        .setEnableServiceBus(true)
+                        .setServiceBusHost("test.invalid")
+                        .setServiceBusTopic("test-topic")
+                        .setServiceBusSubscription("default")
+                        .setServiceBusUsername("test-user")
+                        .setServiceBusPassword("test-password")
+                        .build());
+
+        final java.util.function.IntConsumer advance = seconds -> {
+            clock.leap(seconds, ChronoUnit.SECONDS);
+
+            sut.handleEvent(new Event(
+                    EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                    java.util.Map.of()));
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+        };
+
+        try {
+            // 1. Connecting: REST remains available.
+            assertEquals(
+                    ZaptecServiceBusClient.Status.CONNECTING,
+                    sut.bus.getStatus());
+
+            advance.accept(301);
+            test.next(new TestCase());
+
+            assertTrue(sut.isRestCommunicationHealthy());
+            assertTrue(countChargerGets(zaptec) > 0);
+            assertTrue(countInstallationGets(zaptec) > 0);
+
+            final long initialChargerGets =
+                    countChargerGets(zaptec);
+
+            final long initialInstallationGets =
+                    countInstallationGets(zaptec);
+
+            // 2. First AMQP connection requires fresh snapshots.
+            sut.bus.connect();
+
+            advance.accept(10);
+            test.next(new TestCase());
+
+            advance.accept(10);
+            test.next(new TestCase());
+
+            assertTrue(sut.isRestCommunicationHealthy());
+
+            assertTrue(countChargerGets(zaptec)
+                    > initialChargerGets);
+
+            assertTrue(countInstallationGets(zaptec)
+                    > initialInstallationGets);
+
+            final long synchronizedChargerGets =
+                    countChargerGets(zaptec);
+
+            final long synchronizedInstallationGets =
+                    countInstallationGets(zaptec);
+
+            // 3. Stable AMQP operation without cyclic REST GETs.
+            for (int i = 0; i < 60; i++) {
+                advance.accept(10);
+                test.next(new TestCase());
+
+                assertTrue(sut.isRestCommunicationHealthy());
+            }
+
+            assertEquals(synchronizedChargerGets,
+                    countChargerGets(zaptec),
+                    "Unexpected cyclic charger polling");
+
+            assertEquals(synchronizedInstallationGets,
+                    countInstallationGets(zaptec),
+                    "Unexpected cyclic installation polling");
+
+            // 4. Receive a live observation without REST polling.
+            sut.bus.emit(
+                    710, "3", "2026-12-08T12:20:00Z");
+
+            advance.accept(10);
+            test.next(new TestCase());
+
+            assertEquals(1L, sut.bus.getReceivedMessages());
+
+            assertEquals(synchronizedChargerGets,
+                    countChargerGets(zaptec));
+
+            assertEquals(synchronizedInstallationGets,
+                    countInstallationGets(zaptec));
+
+            // 5. Lost AMQP connection: resume REST polling.
+            sut.bus.disconnect();
+
+            advance.accept(10);
+            test.next(new TestCase());
+
+            advance.accept(10);
+            test.next(new TestCase());
+
+            assertTrue(sut.isRestCommunicationHealthy());
+
+            assertTrue(countChargerGets(zaptec)
+                    > synchronizedChargerGets);
+
+            assertTrue(countInstallationGets(zaptec)
+                    > synchronizedInstallationGets);
+
+            final long fallbackChargerGets =
+                    countChargerGets(zaptec);
+
+            final long fallbackInstallationGets =
+                    countInstallationGets(zaptec);
+
+            // 6. Reconnect requires another synchronization.
+            sut.bus.connect();
+
+            assertEquals(2L,
+                    sut.bus.getConnectionGeneration());
+
+            advance.accept(10);
+            test.next(new TestCase());
+
+            advance.accept(10);
+            test.next(new TestCase());
+
+            assertTrue(sut.isRestCommunicationHealthy());
+
+            assertTrue(countChargerGets(zaptec)
+                    > fallbackChargerGets);
+
+            assertTrue(countInstallationGets(zaptec)
+                    > fallbackInstallationGets);
+
+            final long reconnectedChargerGets =
+                    countChargerGets(zaptec);
+
+            final long reconnectedInstallationGets =
+                    countInstallationGets(zaptec);
+
+            // 7. REST polling stops again after reconnect.
+            for (int i = 0; i < 30; i++) {
+                advance.accept(10);
+                test.next(new TestCase());
+
+                assertTrue(sut.isRestCommunicationHealthy());
+            }
+
+            assertEquals(reconnectedChargerGets,
+                    countChargerGets(zaptec));
+
+            assertEquals(reconnectedInstallationGets,
+                    countInstallationGets(zaptec));
+
+            // External ownership must never cause local writes.
+            assertEquals(0, zaptec.writes.size());
+            assertEquals(0, zaptec.chargerWrites.size());
+
+            // 8. Ownership changes invalidate the installation
+            // snapshot but must not immediately degrade communication.
+            sut.setControlSuspended(true);
+            sut.setExternalControlActive(false);
+
+            assertTrue(sut.isRestCommunicationHealthy(),
+                    "Initial refresh grace period missing");
+
+            // Read the original deadline without changing it.
+            final var deadlineField =
+                    EvseChargePointZaptecImpl.class
+                            .getDeclaredField(
+                                    "installationRefreshDeadline");
+
+            deadlineField.setAccessible(true);
+
+            final long originalDeadline =
+                    deadlineField.getLong(sut);
+
+            final long remainingMs =
+                    originalDeadline - clock.millis();
+
+            assertTrue(remainingMs >= 30000L);
+
+            // Advance halfway without delivering a REST snapshot.
+            clock.leap(
+                    remainingMs / 2,
+                    ChronoUnit.MILLIS);
+
+            sut.setExternalControlActive(true);
+
+            assertTrue(sut.isRestCommunicationHealthy(),
+                    "Repeated ownership change lost grace period");
+
+            assertEquals(originalDeadline,
+                    deadlineField.getLong(sut),
+                    "Ownership change extended refresh deadline");
+
+            // Cross the original deadline, still without REST.
+            clock.leap(
+                    originalDeadline - clock.millis() + 1,
+                    ChronoUnit.MILLIS);
+
+            assertTrue(!sut.isRestCommunicationHealthy(),
+                    "Expired refresh deadline masked missing REST");
+
+            // Further ownership changes must not restore health.
+            sut.setExternalControlActive(false);
+            sut.setExternalControlActive(true);
+
+            assertTrue(!sut.isRestCommunicationHealthy(),
+                    "Ownership change revived expired grace period");
+
+            assertEquals(0L,
+                    deadlineField.getLong(sut));
+
+            // A successful REST refresh restores communication.
+            advance.accept(10);
+            test.next(new TestCase());
+
+            assertTrue(sut.isRestCommunicationHealthy(),
+                    "Successful REST refresh did not restore health");
+
+            assertEquals(0, zaptec.writes.size());
+            assertEquals(0, zaptec.chargerWrites.size());
+
+        } finally {
+            test.deactivate();
+        }
+
+        assertEquals(
+                ZaptecServiceBusClient.Status.STOPPED,
+                sut.bus.getStatus());
+    }
 
     private static class SimulatedZaptec {
 
@@ -375,6 +759,17 @@ class EvseChargePointZaptecImplTest {
     @Test
     void testTakeoverGuardLifecycle()
             throws Exception {
+        this.runTakeoverGuardLifecycle(false);
+    }
+
+    @Test
+    void testTakeoverGuardLifecycleWithServiceBus()
+            throws Exception {
+        this.runTakeoverGuardLifecycle(true);
+    }
+
+    private void runTakeoverGuardLifecycle(boolean amqp)
+            throws Exception {
 
         final var clock = createDummyClock();
 
@@ -409,7 +804,7 @@ class EvseChargePointZaptecImplTest {
 
         zaptec.register(http);
 
-        final var sut = new EvseChargePointZaptecImpl();
+        final var sut = new AmqpTestChargePoint();
 
         final var test = new ComponentTest(sut)
                 .addReference("componentManager",
@@ -426,6 +821,12 @@ class EvseChargePointZaptecImplTest {
                         .setPhaseSwitchEnabled(true)
                         .setMaxCurrent(16)
                         .setTakeoverStateDirectory(directory.toString())
+                        .setEnableServiceBus(amqp)
+                        .setServiceBusHost("test.invalid")
+                        .setServiceBusTopic("test-topic")
+                        .setServiceBusSubscription("default")
+                        .setServiceBusUsername("test-user")
+                        .setServiceBusPassword("test-password")
                         .build());
 
         final Runnable flush = () -> {
@@ -446,6 +847,18 @@ class EvseChargePointZaptecImplTest {
             clock.leap(301, ChronoUnit.SECONDS);
             poll.run();
             test.next(new TestCase());
+
+            if (amqp) {
+                sut.bus.connect();
+
+                clock.leap(10, ChronoUnit.SECONDS);
+                poll.run();
+                test.next(new TestCase());
+
+                clock.leap(10, ChronoUnit.SECONDS);
+                poll.run();
+                test.next(new TestCase());
+            }
 
             sut.setControlSuspended(true);
 
@@ -513,12 +926,63 @@ class EvseChargePointZaptecImplTest {
             poll.run();
             test.next(new TestCase());
 
+            if (amqp) {
+                // REST reports zero, but AMQP reports a newer
+                // conflicting charger limit.
+                sut.bus.emit(
+                        510, "32",
+                        "2026-12-08T12:00:31Z");
+
+                assertTrue(!sut.prepareTakeoverGuard());
+
+                assertTrue(sut.isTakeoverRecoveryPending());
+                assertTrue(java.nio.file.Files.exists(recoveryFile));
+
+                assertEquals(1, zaptec.chargerWrites.size());
+                assertEquals(0, zaptec.writes.size());
+
+                // Repeated polling of the older REST observation
+                // must not resolve the conflict.
+                clock.leap(10, ChronoUnit.SECONDS);
+                poll.run();
+                test.next(new TestCase());
+
+                assertTrue(!sut.prepareTakeoverGuard());
+
+                // Only a newer matching observation may resolve it.
+                zaptec.chargerState = zaptec.chargerState.replace(
+                        "\"Timestamp\": \"2026-12-08T12:00:30\"",
+                        "\"Timestamp\": \"2026-12-08T12:00:32\"");
+
+                clock.leap(10, ChronoUnit.SECONDS);
+                poll.run();
+                test.next(new TestCase());
+            }
+
             assertTrue(sut.prepareTakeoverGuard());
 
             assertTrue(sut.isTakeoverRecoveryPending());
             assertTrue(java.nio.file.Files.exists(recoveryFile));
 
-            assertEquals(1, zaptec.chargerWrites.size());
+            final int guardWriteCount =
+                    zaptec.chargerWrites.size();
+
+            if (amqp) {
+                assertTrue(guardWriteCount >= 1);
+            } else {
+                assertEquals(1, guardWriteCount);
+            }
+
+            for (var body : zaptec.chargerWrites) {
+                final var command = com.google.gson.JsonParser
+                        .parseString(body)
+                        .getAsJsonObject();
+
+                assertEquals(0,
+                        command.get("maxChargeCurrent").getAsInt(),
+                        "Guard retries must only request zero current");
+            }
+
             assertEquals(0, zaptec.writes.size());
 
 
@@ -529,7 +993,7 @@ class EvseChargePointZaptecImplTest {
             flush.run();
 
             assertEquals(1, zaptec.writes.size());
-            assertEquals(1, zaptec.chargerWrites.size());
+            assertEquals(guardWriteCount, zaptec.chargerWrites.size());
 
             final var installationWrite = com.google.gson.JsonParser
                     .parseString(zaptec.writes.getLast())
@@ -546,7 +1010,7 @@ class EvseChargePointZaptecImplTest {
             test.next(new TestCase());
 
             assertTrue(!sut.completeTakeoverGuard());
-            assertEquals(1, zaptec.chargerWrites.size());
+            assertEquals(guardWriteCount, zaptec.chargerWrites.size());
 
             // Installation now confirms zero on all phases.
             zaptec.installation = INSTALLATION;
@@ -562,7 +1026,7 @@ class EvseChargePointZaptecImplTest {
 
             flush.run();
 
-            assertEquals(2, zaptec.chargerWrites.size());
+            assertEquals(guardWriteCount + 1, zaptec.chargerWrites.size());
 
             final var restoreWrite = com.google.gson.JsonParser
                     .parseString(zaptec.chargerWrites.getLast())
@@ -599,7 +1063,7 @@ class EvseChargePointZaptecImplTest {
             assertTrue(!java.nio.file.Files.exists(recoveryFile));
 
             assertEquals(1, zaptec.writes.size());
-            assertEquals(2, zaptec.chargerWrites.size());
+            assertEquals(guardWriteCount + 1, zaptec.chargerWrites.size());
 
             // Repeated completion must not issue additional writes.
             assertTrue(sut.completeTakeoverGuard());
@@ -607,7 +1071,7 @@ class EvseChargePointZaptecImplTest {
             flush.run();
 
             assertEquals(1, zaptec.writes.size());
-            assertEquals(2, zaptec.chargerWrites.size());
+            assertEquals(guardWriteCount + 1, zaptec.chargerWrites.size());
 
             // Release local ownership and simulate a later
             // handover back to external control.
@@ -616,6 +1080,16 @@ class EvseChargePointZaptecImplTest {
 
             sut.setControlSuspended(true);
             sut.setExternalControlActive(true);
+
+            assertTrue(sut.isRestCommunicationHealthy());
+
+            if (amqp) {
+                clock.leap(10, ChronoUnit.SECONDS);
+                poll.run();
+                test.next(new TestCase());
+
+                assertTrue(sut.isRestCommunicationHealthy());
+            }
 
             // A second takeover must create a new persistent
             // guard and must not reuse the previous confirmation.
@@ -626,7 +1100,7 @@ class EvseChargePointZaptecImplTest {
 
             flush.run();
 
-            assertEquals(3, zaptec.chargerWrites.size());
+            assertEquals(guardWriteCount + 2, zaptec.chargerWrites.size());
 
             final var secondGuardWrite = com.google.gson.JsonParser
                     .parseString(zaptec.chargerWrites.getLast())

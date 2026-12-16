@@ -109,6 +109,28 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
     private volatile long lastSuccessfulPoll;
 
     private volatile boolean installationRequestPending;
+    private volatile boolean installationRestPollRequested = true;
+    private long installationRevision;
+    private long installationRefreshDeadline;
+
+    private boolean isExpectedInstallationRefreshPending() {
+        return this.getTelemetryMode() == TelemetryMode.AMQP_ACTIVE
+                && this.installationRefreshDeadline > 0
+                && this.componentManager.getClock().millis()
+                        < this.installationRefreshDeadline;
+    }
+
+    private synchronized void invalidateInstallationSnapshot() {
+        this.installationRevision++;
+        this.installationRefreshDeadline = 0L;
+        this.lastSuccessfulInstallationPoll = 0L;
+        this.successfulInstallationPollStartedAt = 0L;
+        this.requestInstallationRestPoll();
+    }
+
+    private synchronized void requestInstallationRestPoll() {
+        this.installationRestPollRequested = true;
+    }
     private volatile long lastSuccessfulInstallationPoll;
     private Integer installationAvailableCurrentMa;
     private Integer installationAvailableCurrentL1Ma;
@@ -195,6 +217,7 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
             int chargerState,
             Instant chargerStateTimestamp,
             Boolean finalStopActive,
+            Instant finalStopTimestamp,
             Integer reportedCurrentMa,
             Instant reportedCurrentTimestamp,
             int phaseMode,
@@ -226,7 +249,7 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
     }
 
     @Activate
-    private void activate(ComponentContext context, Config config) {
+    void activate(ComponentContext context, Config config) {
         super.activate(context, config.id(), config.alias(), config.enabled());
         this.config = config;
         this.lastPhaseWrite = this.componentManager.getClock().millis();
@@ -240,8 +263,33 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                 config.chargerId(),
                 config.httpTimeoutSeconds());
         this.initializeTakeoverStore();
+
+        this.installationRequestPending = false;
+        this.installationPollStartedAt = 0L;
+        this.invalidateInstallationSnapshot();
+
+        this.requestPending = false;
+        this.lastPoll = 0L;
+        this.lastSuccessfulPoll = 0L;
+        this.successfulChargerPollStartedAt = 0L;
+        this.restControlSnapshot = null;
+        this.chargerRestPollRequested = true;
+
+        this.lastAcceptedCurrent = null;
+        this.currentAcceptedAt = 0L;
+
         this.running = true;
         this.startServiceBus();
+    }
+
+    ZaptecServiceBusClient createServiceBusClient(
+            ZaptecServiceBusClient.Credentials credentials,
+            String chargerId,
+            java.util.function.Consumer<ZaptecMessageDecoder.Observation>
+                    observationConsumer) {
+
+        return new ZaptecServiceBusClient(
+                credentials, chargerId, observationConsumer);
     }
 
     private synchronized void startServiceBus() {
@@ -277,7 +325,7 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
             this.serviceBusGeneration = generation;
 
             this.serviceBusClient =
-                    new ZaptecServiceBusClient(
+                    this.createServiceBusClient(
                             credentials,
                             this.config.chargerId(),
                             observation -> this.acceptServiceBusObservation(
@@ -314,6 +362,11 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
         this.synchronizedConnectionGeneration = -1L;
         this.synchronizationRevision++;
         this.cacheConnectionGeneration = generation;
+
+        this.installationRefreshDeadline = 0L;
+        this.lastSuccessfulInstallationPoll = 0L;
+        this.successfulInstallationPollStartedAt = 0L;
+        this.requestInstallationRestPoll();
 
         this.lastSuccessfulPoll = 0L;
         this.successfulChargerPollStartedAt = 0L;
@@ -361,6 +414,11 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
         this.synchronizationRevision++;
         this.observationCache.clear();
         this.lastSuccessfulPoll = 0L;
+
+        this.installationRefreshDeadline = 0L;
+        this.lastSuccessfulInstallationPoll = 0L;
+        this.successfulInstallationPollStartedAt = 0L;
+        this.requestInstallationRestPoll();
         this.successfulChargerPollStartedAt = 0L;
         this.restControlSnapshot = null;
         this.chargerRestPollRequested = true;
@@ -409,6 +467,8 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
         this.synchronizationRevision++;
         this.synchronizedConnectionGeneration = -1L;
         this.cacheConnectionGeneration = -1L;
+
+        this.invalidateInstallationSnapshot();
 
         var client = this.serviceBusClient;
         this.serviceBusClient = null;
@@ -532,11 +592,14 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                 ? pollClient.getConnectionGeneration()
                 : -1L;
 
-        CompletableFuture<JsonArray> future = this.api.getChargerState();
+        final var chargerPollApi = this.api;
+        CompletableFuture<JsonArray> future =
+                chargerPollApi.getChargerState();
 
         future.whenComplete((states, error) -> {
+            synchronized (this) {
             try {
-                if (!this.running) {
+                if (!this.running || chargerPollApi != this.api) {
                     return;
                 }
                 if (error != null) {
@@ -584,7 +647,8 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                                 == ZaptecServiceBusClient.Status.CONNECTED
                             && pollClient.getConnectionGeneration()
                                 == pollConnectionGeneration
-                            && this.hasCompleteServiceBusSnapshot()) {
+                            && (this.restControlSnapshot != null
+                            && this.hasCompleteServiceBusSnapshot())) {
 
                         if (this.synchronizedConnectionGeneration
                                 != pollConnectionGeneration) {
@@ -619,7 +683,10 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                         .setNextValue(false);
                 LOG.warn("Zaptec charger state processing failed", e);
             } finally {
-                this.requestPending = false;
+                if (chargerPollApi == this.api) {
+                    this.requestPending = false;
+                }
+            }
             }
         });
     }
@@ -691,6 +758,7 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                 .whenComplete((result, error) -> {
                     synchronized (this) {
                         this.writePending = false;
+                        this.requestInstallationRestPoll();
                         if (!this.running) {
                             return;
                         }
@@ -727,7 +795,49 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                         && Boolean.TRUE.equals(this.finalStopActive));
     }
 
+    private boolean hasUnconfirmedInstallationCurrent() {
+        return this.lastAcceptedCurrent != null
+                && this.currentAcceptedAt > 0
+                && (this.successfulInstallationPollStartedAt
+                        <= this.currentAcceptedAt
+                    || !this.matchesKnownInstallationCurrent(
+                            this.lastAcceptedCurrent));
+    }
+
+    private synchronized boolean isInstallationRestPollRequired() {
+        if (this.getTelemetryMode() != TelemetryMode.AMQP_ACTIVE) {
+            return true;
+        }
+
+        if (this.installationRestPollRequested
+                || !this.hasKnownInstallationState()) {
+            return true;
+        }
+
+        if (this.takeoverOriginalCurrentMa != null
+                || this.takeoverGuardState != TakeoverGuardState.IDLE
+                || this.preparingLocalControl
+                || this.preparingExternalControl
+                || this.phaseTarget != -1
+                || this.phaseAbortLatched) {
+            return true;
+        }
+
+        if (this.hasUnconfirmedInstallationCurrent()) {
+            return true;
+        }
+
+        return !this.externalControlActive
+                && this.config.resumeExternalStop()
+                && this.chargerState == 5
+                && Boolean.TRUE.equals(this.finalStopActive);
+    }
+
     private synchronized void pollInstallationIfDue(long now) {
+        if (!this.isInstallationRestPollRequired()) {
+            return;
+        }
+
         if (this.installationRequestPending
                 || now - this.installationPollStartedAt
                         < this.config.pollingIntervalSeconds()
@@ -745,9 +855,14 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
         }
 
         this.installationRequestPending = true;
+        this.installationRestPollRequested = false;
         this.installationPollStartedAt = this.componentManager.getClock().millis();
 
-        this.api.getInstallationSettings(this.config.installationId())
+        final long pollRevision = this.synchronizationRevision;
+        final long pollInstallationRevision = this.installationRevision;
+        final var pollApi = this.api;
+
+        pollApi.getInstallationSettings(this.config.installationId())
                 .whenComplete((settings, error) -> {
                     synchronized (this) {
                         try {
@@ -755,8 +870,29 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                                 return;
                             }
 
+                            if (pollApi != this.api) {
+                                return;
+                            }
+
+                            this.refreshServiceBusConnection();
+
+                            if (pollRevision
+                                    != this.synchronizationRevision
+                                    || pollInstallationRevision
+                                        != this.installationRevision) {
+                                this.lastSuccessfulInstallationPoll = 0L;
+                                this.successfulInstallationPollStartedAt = 0L;
+                                this.requestInstallationRestPoll();
+
+                                LOG.debug(
+                                        "Discarding obsolete Zaptec installation snapshot");
+                                return;
+                            }
+
                             if (error != null) {
                                 this.lastSuccessfulInstallationPoll = 0;
+                                this.installationRefreshDeadline = 0L;
+                                this.requestInstallationRestPoll();
                                 LOG.warn("Zaptec installation poll failed: "
                                         + error.getClass().getSimpleName());
                                 return;
@@ -765,9 +901,13 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                             this.processInstallationSettings(settings);
                         } catch (RuntimeException e) {
                             this.lastSuccessfulInstallationPoll = 0;
+                            this.installationRefreshDeadline = 0L;
+                            this.requestInstallationRestPoll();
                             LOG.warn("Invalid Zaptec installation settings");
                         } finally {
-                            this.installationRequestPending = false;
+                            if (pollApi == this.api) {
+                                this.installationRequestPending = false;
+                            }
                         }
                     }
                 });
@@ -812,6 +952,7 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
         this.successfulInstallationPollStartedAt =
                 this.installationPollStartedAt;
         this.lastSuccessfulInstallationPoll = this.componentManager.getClock().millis();
+        this.installationRefreshDeadline = 0L;
 
         if (changed) {
             LOG.info("Zaptec installation: available={} mA, max={} mA, chargers={}",
@@ -923,44 +1064,104 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
 
     private synchronized void updateInstallationDiagnostics() {
         boolean fresh = this.hasFreshInstallationState();
+        boolean known = this.hasKnownInstallationState();
 
         this.channel(EvseChargePointZaptec.ChannelId.INSTALLATION_STATE_FRESH)
                 .setNextValue(fresh);
 
         this.channel(EvseChargePointZaptec.ChannelId.INSTALLATION_AVAILABLE_CURRENT)
-                .setNextValue(fresh ? this.installationAvailableCurrentMa : null);
+                .setNextValue(known ? this.installationAvailableCurrentMa : null);
 
         this.channel(EvseChargePointZaptec.ChannelId.INSTALLATION_AVAILABLE_CURRENT_L1)
-                .setNextValue(fresh ? this.installationAvailableCurrentL1Ma : null);
+                .setNextValue(known ? this.installationAvailableCurrentL1Ma : null);
 
         this.channel(EvseChargePointZaptec.ChannelId.INSTALLATION_AVAILABLE_CURRENT_L2)
-                .setNextValue(fresh ? this.installationAvailableCurrentL2Ma : null);
+                .setNextValue(known ? this.installationAvailableCurrentL2Ma : null);
 
         this.channel(EvseChargePointZaptec.ChannelId.INSTALLATION_AVAILABLE_CURRENT_L3)
-                .setNextValue(fresh ? this.installationAvailableCurrentL3Ma : null);
+                .setNextValue(known ? this.installationAvailableCurrentL3Ma : null);
 
         this.channel(EvseChargePointZaptec.ChannelId.INSTALLATION_MAX_CURRENT)
-                .setNextValue(fresh ? this.installationMaxCurrentMa : null);
+                .setNextValue(known ? this.installationMaxCurrentMa : null);
 
         this.channel(EvseChargePointZaptec.ChannelId.INSTALLATION_CHARGER_COUNT)
-                .setNextValue(fresh ? this.installationChargerCount : null);
+                .setNextValue(known ? this.installationChargerCount : null);
     }
 
-    private boolean hasInstallationControlCapability() {
-        return this.hasFreshInstallationState()
+    private boolean hasKnownInstallationState() {
+        return this.config != null
+                && this.lastSuccessfulInstallationPoll > 0;
+    }
+
+    private boolean hasKnownInstallationControlCapability() {
+        return this.hasKnownInstallationState()
                 && this.installationCurrentMode == 0
                 && this.installationChargerCount == 1
                 && this.installationMaxCurrentMa != null
                 && this.installationMaxCurrentMa >= 6000;
     }
 
-    private boolean isInstallationCurrentConfirmed(int amps) {
+    private synchronized boolean requireFreshInstallationState() {
+        if (this.hasFreshInstallationState()) {
+            return true;
+        }
+
+        this.requestInstallationRestPoll();
+        return false;
+    }
+
+    private boolean hasInstallationControlCapability() {
+        return this.hasKnownInstallationControlCapability()
+                && (this.hasFreshInstallationState()
+                    || this.getTelemetryMode()
+                        == TelemetryMode.AMQP_ACTIVE);
+    }
+
+    private boolean matchesKnownInstallationCurrent(int amps) {
         int ma = amps * 1000;
-        return this.hasFreshInstallationState()
+        return this.hasKnownInstallationState()
                 && java.util.Objects.equals(this.installationAvailableCurrentMa, ma)
                 && java.util.Objects.equals(this.installationAvailableCurrentL1Ma, ma)
                 && java.util.Objects.equals(this.installationAvailableCurrentL2Ma, ma)
                 && java.util.Objects.equals(this.installationAvailableCurrentL3Ma, ma);
+    }
+
+    /**
+     * Checks whether the last locally accepted setpoint
+     * was subsequently confirmed by an installation poll.
+     *
+     * In synchronized AMQP operation this confirmation
+     * does not expire solely because of elapsed time.
+     * Never use for safety-critical transitions.
+     */
+    private boolean isSteadyStateCurrentConfirmed(int amps) {
+        if (this.lastAcceptedCurrent == null
+                || this.lastAcceptedCurrent != amps
+                || this.currentAcceptedAt <= 0
+                || this.successfulInstallationPollStartedAt
+                        <= this.currentAcceptedAt) {
+            return false;
+        }
+
+        if (this.getTelemetryMode() == TelemetryMode.AMQP_ACTIVE
+                && !this.externalControlActive
+                && !this.controlSuspended
+                && !this.preparingLocalControl
+                && !this.preparingExternalControl
+                && !this.isTakeoverRecoveryPending()
+                && this.takeoverGuardState == TakeoverGuardState.IDLE
+                && this.phaseTarget == -1
+                && !this.phaseAbortLatched
+                && !this.phaseFailed) {
+            return this.matchesKnownInstallationCurrent(amps);
+        }
+
+        return this.isInstallationCurrentConfirmed(amps);
+    }
+
+    private boolean isInstallationCurrentConfirmed(int amps) {
+        return this.hasFreshInstallationState()
+                && this.matchesKnownInstallationCurrent(amps);
     }
 
     /**
@@ -983,14 +1184,20 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
             }
         }
 
-        return this.hasFreshInstallationState()
+        final boolean usableInstallationState =
+                this.hasFreshInstallationState()
+                || (this.getTelemetryMode() == TelemetryMode.AMQP_ACTIVE
+                    && this.lastAcceptedCurrent != null
+                    && this.isSteadyStateCurrentConfirmed(
+                            this.lastAcceptedCurrent));
+
+        return usableInstallationState
                 && this.installationAvailableCurrentMa != null
                 && amps * 1000 < this.installationAvailableCurrentMa;
     }
 
     private boolean hasFreshInstallationState() {
-        return this.config != null
-                && this.lastSuccessfulInstallationPoll > 0
+        return this.hasKnownInstallationState()
                 && this.componentManager.getClock().millis()
                         - this.lastSuccessfulInstallationPoll
                         <= Math.max(30L,
@@ -1277,6 +1484,11 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
         this.reportedCurrentTimestamp = null;
         this.chargerState = -1;
         this.chargerStateTimestamp = null;
+
+        Instant finalStopTimestamp = null;
+        var seenControlStates = new java.util.HashSet<Integer>();
+        boolean invalidControlSnapshot = false;
+
         for (var element : states) {
             var state = element.getAsJsonObject();
             if (!state.has("StateId") || !state.has("ValueAsString")
@@ -1286,6 +1498,14 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
 
             int id = state.get("StateId").getAsInt();
             String value = state.get("ValueAsString").getAsString();
+
+            if (id == 510 || id == 519 || id == 710 || id == 718) {
+                if (!seenControlStates.add(id)
+                        || !isValidControlObservation(id, value)) {
+                    invalidControlSnapshot = true;
+                    continue;
+                }
+            }
 
             try {
                 switch (id) {
@@ -1301,8 +1521,8 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                     int chargerState = Integer.parseInt(value);
                     this.chargerState = chargerState;
                     try {
-                        this.chargerStateTimestamp = LocalDateTime.parse(
-                                state.get("Timestamp").getAsString()).toInstant(ZoneOffset.UTC);
+                        this.chargerStateTimestamp = parseObservationTimestamp(
+                                state.get("Timestamp").getAsString());
                     } catch (RuntimeException e) {
                         this.chargerStateTimestamp = null;
                     }
@@ -1313,7 +1533,14 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
 
                 }
                 case 718 -> {
-                    this.finalStopActive = Integer.parseInt(value) != 0;
+                    this.finalStopActive = Integer.parseInt(value) == 1;
+
+                    try {
+                        finalStopTimestamp = parseObservationTimestamp(
+                                state.get("Timestamp").getAsString());
+                    } catch (RuntimeException e) {
+                        finalStopTimestamp = null;
+                    }
                     this.channel(EvseChargePointZaptec.ChannelId.FINAL_STOP_ACTIVE)
                             .setNextValue(this.finalStopActive);
                 }
@@ -1331,9 +1558,8 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                             (int) Math.round(amps * 1000);
 
                     try {
-                        this.reportedCurrentTimestamp = LocalDateTime.parse(
-                                state.get("Timestamp").getAsString())
-                                .toInstant(ZoneOffset.UTC);
+                        this.reportedCurrentTimestamp = parseObservationTimestamp(
+                                state.get("Timestamp").getAsString());
                     } catch (RuntimeException e) {
                         this.reportedCurrentTimestamp = null;
                     }
@@ -1344,8 +1570,8 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                 case 519 -> {
                     this.phaseMode = Integer.parseInt(value);
                     try {
-                        this.phaseModeTimestamp = LocalDateTime.parse(
-                                state.get("Timestamp").getAsString()).toInstant(ZoneOffset.UTC);
+                        this.phaseModeTimestamp = parseObservationTimestamp(
+                                state.get("Timestamp").getAsString());
                     } catch (RuntimeException e) {
                         this.phaseModeTimestamp = null;
                     }
@@ -1366,16 +1592,29 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
 
         this.resumeStatePoll = this.lastPoll;
 
-        this.restControlSnapshot = new RestControlSnapshot(
+        this.restControlSnapshot =
+                !invalidControlSnapshot
+                && this.hasCompleteServiceBusSnapshot()
+                && finalStopTimestamp != null
+                ? new RestControlSnapshot(
                 this.chargerState,
                 this.chargerStateTimestamp,
                 this.finalStopActive,
+                finalStopTimestamp,
                 this.reportedCurrentMa,
                 this.reportedCurrentTimestamp,
                 this.phaseMode,
                 this.phaseModeTimestamp,
                 this.lastPoll,
-                this.componentManager.getClock().millis());
+                this.componentManager.getClock().millis())
+                : null;
+
+        if (this.restControlSnapshot == null
+                && this.config != null
+                && this.config.enableServiceBus()) {
+            this.chargerRestPollRequested = true;
+            this.synchronizedConnectionGeneration = -1L;
+        }
 
         if (this.running && this.isEnabled() && !this.isReadOnly()) {
             this.updatePhaseTimeoutState(
@@ -1386,6 +1625,8 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
         if (this.phaseAbortLatched
                 && this.chargerState == 1
                 && this.chargerStateTimestamp != null
+                && this.isLiveControlValueConsistent(
+                        710, 1, this.chargerStateTimestamp)
                 && this.chargerStateTimestampAtAbort != null
                 && this.chargerStateTimestamp.isAfter(this.chargerStateTimestampAtAbort)
                 && !this.writePending
@@ -1416,6 +1657,7 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
 
             if (snapshot != null
                     && snapshot.phaseMode() == this.phaseTarget
+                    && this.isLivePhaseConsistent(snapshot)
                     && snapshot.phaseModeTimestamp() != null
                     && this.phaseModeTimestampBeforeWrite != null
                     && snapshot.phaseModeTimestamp().isAfter(
@@ -1621,6 +1863,10 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                 && transitionPowerAllowed && requested >= 6) {
             var direction = actions.phaseSwitch().direction();
             if (direction != null && this.canSwitchPhase()) {
+                if (!this.requireFreshInstallationState()) {
+                    return;
+                }
+
                 int target = direction == PhaseSwitchDirection.TO_SINGLE_PHASE ? 1 : 4;
                 if (target != this.phaseMode) {
                     this.phaseModeTimestampBeforeWrite = this.phaseModeTimestamp;
@@ -1638,6 +1884,7 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                             this.config.installationId(), 6, target == 1).whenComplete((result, error) -> {
                         synchronized (this) {
                             this.writePending = false;
+                            this.requestInstallationRestPoll();
                             if (error != null) {
                                 // The remote command may have been executed despite the error.
                                 this.phaseFailed = true;
@@ -1677,6 +1924,7 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                 && resumeSnapshot != null
                 && resumeSnapshot.chargerState() == 5
                 && Boolean.TRUE.equals(resumeSnapshot.finalStopActive())
+                && this.isLiveResumeConsistent(resumeSnapshot)
                 && this.lastAcceptedCurrent != null
                 && this.lastAcceptedCurrent == amps && this.currentAcceptedAt > 0
                 && resumeSnapshot.pollStartedAt()
@@ -1690,17 +1938,22 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                 this.api.resumeCharging().whenComplete((result, error) -> {
                     synchronized (this) {
                         this.writePending = false;
+                        this.chargerRestPollRequested = true;
                         if (error != null) LOG.warn("Zaptec resume request failed: " + error.getClass().getSimpleName());
                     }
                 });
             }
             return;
         }
-        if (this.lastAcceptedCurrent != null && this.lastAcceptedCurrent == amps
-                && this.isInstallationCurrentConfirmed(amps)
-                && this.successfulInstallationPollStartedAt > this.currentAcceptedAt) {
+        if (this.isSteadyStateCurrentConfirmed(amps)) {
             return;
         }
+        if (amps > 0
+                && !priorityReduction
+                && !this.requireFreshInstallationState()) {
+            return;
+        }
+
         if (amps == 0) {
             if (this.isInstallationCurrentConfirmed(0)
                     && this.lastAcceptedCurrent != null
@@ -1761,6 +2014,7 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                 this.config.installationId(), amps).whenComplete((result, error) -> {
             synchronized (this) {
                 this.writePending = false;
+                this.requestInstallationRestPoll();
                 if (!this.running) {
                     return;
                 }
@@ -1852,7 +2106,11 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
         return this.running
                 && this.isEnabled()
                 && this.hasFreshState()
-                && this.hasFreshInstallationState();
+                && (this.hasFreshInstallationState()
+                    || (this.getTelemetryMode()
+                            == TelemetryMode.AMQP_ACTIVE
+                        && this.hasKnownInstallationState())
+                    || this.isExpectedInstallationRefreshPending());
     }
 
     /**
@@ -1878,6 +2136,60 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                 && timestampBeforeWrite != null
                 && snapshot.reportedCurrentTimestamp().isAfter(
                         timestampBeforeWrite);
+    }
+
+    private boolean isLiveControlValueConsistent(
+            int stateId, int expected, Instant restTimestamp) {
+
+        if (this.getTelemetryMode() != TelemetryMode.AMQP_ACTIVE) {
+            return true;
+        }
+
+        var observation = this.observationCache.snapshot().get(stateId);
+
+        if (observation == null) {
+            this.chargerRestPollRequested = true;
+            return false;
+        }
+
+        if (restTimestamp != null
+                && observation.timestamp().isBefore(restTimestamp)) {
+            return true;
+        }
+
+        try {
+            if (Integer.parseInt(observation.value()) == expected) {
+                return true;
+            }
+        } catch (RuntimeException ignored) {
+            // Invalid control values cannot confirm a command.
+        }
+
+        this.chargerRestPollRequested = true;
+        return false;
+    }
+
+    private boolean isLivePhaseConsistent(
+            RestControlSnapshot snapshot) {
+
+        return snapshot != null
+                && this.isLiveControlValueConsistent(
+                        519,
+                        snapshot.phaseMode(),
+                        snapshot.phaseModeTimestamp());
+    }
+
+    private boolean isLiveResumeConsistent(
+            RestControlSnapshot snapshot) {
+
+        return snapshot != null
+                && snapshot.chargerState() == 5
+                && Boolean.TRUE.equals(snapshot.finalStopActive())
+                && this.isLiveControlValueConsistent(
+                        710, 5, snapshot.chargerStateTimestamp())
+                && this.isLiveControlValueConsistent(
+                        718, 1, snapshot.finalStopTimestamp())
+                && this.isLivePhaseConsistent(snapshot);
     }
 
     private boolean isLiveChargerLimitConsistent(
@@ -1985,7 +2297,8 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                 || this.takeoverStore == null
                 || this.takeoverStoreFault
                 || !this.isRestCommunicationHealthy()
-                || !this.hasInstallationControlCapability()
+                || (!this.requireFreshInstallationState()
+                    || !this.hasInstallationControlCapability())
                 || this.writePending) {
             return false;
         }
@@ -2210,7 +2523,8 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                 || this.takeoverOriginalCurrentMa == null
                 || !this.isRestCommunicationHealthy()
                 || (!externalOwnerActive
-                    && !this.hasInstallationControlCapability())
+                    && (!this.requireFreshInstallationState()
+                    || !this.hasInstallationControlCapability()))
                 || this.writePending) {
             return false;
         }
@@ -2416,7 +2730,8 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                 || this.config.readOnly()
                 || this.config.maxCurrent() < 6
                 || !this.isRestCommunicationHealthy()
-                || !this.hasInstallationControlCapability()) {
+                || (!this.requireFreshInstallationState()
+                    || !this.hasInstallationControlCapability())) {
             this.cancelLocalControlPreparation();
             return false;
         }
@@ -2474,6 +2789,7 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                 .whenComplete((result, error) -> {
                     synchronized (this) {
                         this.writePending = false;
+                        this.requestInstallationRestPoll();
 
                         if (!this.running
                                 || !this.preparingLocalControl
@@ -2522,7 +2838,8 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
 
         if (!this.running || !this.isEnabled() || this.isReadOnly()
                 || this.writePending
-                || !this.hasInstallationControlCapability()) {
+                || (!this.requireFreshInstallationState()
+                    || !this.hasInstallationControlCapability())) {
             return false;
         }
 
@@ -2567,6 +2884,7 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                 .whenComplete((result, error) -> {
                     synchronized (this) {
                         this.writePending = false;
+                        this.requestInstallationRestPoll();
                         if (!this.running
                                 || this.externalControlActive
                                 || !this.preparingExternalControl) {
@@ -2629,9 +2947,46 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
             this.discardExternalPhaseTarget();
         }
         if (this.externalControlActive == active) return;
+
+        final boolean amqpActive =
+                this.getTelemetryMode() == TelemetryMode.AMQP_ACTIVE;
+
+        final long existingRefreshDeadline =
+                this.isExpectedInstallationRefreshPending()
+                        ? this.installationRefreshDeadline
+                        : 0L;
+
+        final boolean expectedRefresh =
+                amqpActive
+                && this.hasKnownInstallationState()
+                && this.isRestCommunicationHealthy();
+
         this.externalControlActive = active;
         this.lastAcceptedCurrent = null;
         this.currentAcceptedAt = 0;
+
+        if (amqpActive) {
+            this.invalidateInstallationSnapshot();
+
+            if (existingRefreshDeadline > 0L) {
+                // Preserve the original deadline across repeated
+                // ownership changes. Never extend an ongoing grace period.
+                this.installationRefreshDeadline =
+                        existingRefreshDeadline;
+
+            } else if (expectedRefresh) {
+                this.installationRefreshDeadline =
+                        this.componentManager.getClock().millis()
+                        + Math.max(30L,
+                                3L * this.config.pollingIntervalSeconds())
+                            * 1000L;
+            }
+        } else {
+            // Preserve REST-only ownership transition semantics.
+            this.requestInstallationRestPoll();
+        }
+
+        this.chargerRestPollRequested = true;
         LOG.info("Zaptec external control active: {}", active);
     }
 

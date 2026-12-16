@@ -18,7 +18,11 @@ import org.apache.qpid.proton.engine.SslDomain;
 import org.apache.qpid.proton.reactor.Reactor;
 import org.apache.qpid.proton.reactor.ReactorOptions;
 
-final class ZaptecServiceBusClient implements AutoCloseable {
+class ZaptecServiceBusClient implements AutoCloseable {
+
+    private static final org.slf4j.Logger LOG =
+            org.slf4j.LoggerFactory.getLogger(
+                    ZaptecServiceBusClient.class);
 
     private static final int PORT = 5671;
     private static final int IDLE_TIMEOUT_MS = 30000;
@@ -145,7 +149,7 @@ final class ZaptecServiceBusClient implements AutoCloseable {
                     try {
                         current.setTimeout(1000);
                         current.start();
-                        System.err.println("AMQP reactor started");
+                        LOG.debug("Zaptec AMQP connection attempt started");
 
                         while (this.running
                                 && !handler.failed
@@ -162,10 +166,10 @@ final class ZaptecServiceBusClient implements AutoCloseable {
                         }
 
                     } finally {
-                        System.err.println("AMQP reactor loop ended: "
-                                + "running=" + this.running
-                                + ", failed=" + handler.failed
-                                + ", connected=" + handler.connected);
+                        LOG.debug(
+                                "Zaptec AMQP reactor ended: running={}, failed={}, connected={}",
+                                this.running, handler.failed,
+                                handler.connected);
                         try {
                             current.stop();
                         } finally {
@@ -175,16 +179,11 @@ final class ZaptecServiceBusClient implements AutoCloseable {
                     }
 
                 } catch (Exception e) {
-                    System.err.println("AMQP exception: " + e.getClass().getName());
-                    for (var frame : e.getStackTrace()) {
-                        System.err.println("    at " + frame);
+                    if (this.running) {
+                        LOG.warn(
+                                "Zaptec AMQP connection attempt failed: {}",
+                                e.getClass().getSimpleName());
                     }
-                    var cause = e.getCause();
-                    while (cause != null) {
-                        System.err.println("Caused by: " + cause.getClass().getName());
-                        cause = cause.getCause();
-                    }
-                    // Never log credentials or raw AMQP messages.
                 }
 
                 if (!this.running) {
@@ -201,6 +200,8 @@ final class ZaptecServiceBusClient implements AutoCloseable {
                 }
 
                 try {
+                    LOG.debug(
+                            "Zaptec AMQP reconnect in {} ms", backoff);
                     Thread.sleep(backoff);
                 } catch (InterruptedException e) {
                     if (!this.running) {
@@ -247,14 +248,14 @@ final class ZaptecServiceBusClient implements AutoCloseable {
 
         @Override
         public void onReactorInit(Event event) {
-            System.err.println("AMQP reactor initialized");
+            LOG.trace("Zaptec AMQP reactor initialized");
             event.getReactor().connectionToHost(
                     credentials.host(), PORT, this);
         }
 
         @Override
         public void onConnectionInit(Event event) {
-            System.err.println("AMQP connection initialized");
+            LOG.trace("Zaptec AMQP connection initialized");
             var connection = event.getConnection();
 
             connection.setContainer(
@@ -277,7 +278,7 @@ final class ZaptecServiceBusClient implements AutoCloseable {
 
         @Override
         public void onConnectionBound(Event event) {
-            System.err.println("AMQP connection bound");
+            LOG.trace("Zaptec AMQP connection bound");
             var transport = event.getTransport();
 
             var domain = Proton.sslDomain();
@@ -309,7 +310,7 @@ final class ZaptecServiceBusClient implements AutoCloseable {
 
         @Override
         public void onLinkRemoteOpen(Event event) {
-            System.err.println("AMQP remote link opened");
+            LOG.trace("Zaptec AMQP remote link opened");
             var receiver = event.getReceiver();
 
             if (receiver == null) {
@@ -323,8 +324,13 @@ final class ZaptecServiceBusClient implements AutoCloseable {
 
             this.connected = true;
             this.connectedAtNanos = System.nanoTime();
-            connectionGeneration.incrementAndGet();
+            final long generation =
+                    connectionGeneration.incrementAndGet();
             status = Status.CONNECTED;
+
+            LOG.info(
+                    "Zaptec AMQP connected (generation {})",
+                    generation);
 
             receiver.flow(32);
         }
@@ -420,6 +426,9 @@ final class ZaptecServiceBusClient implements AutoCloseable {
 
             } catch (RuntimeException e) {
                 rejectedMessages++;
+                LOG.debug(
+                        "Zaptec AMQP message rejected: {}",
+                        e.getClass().getSimpleName());
                 return;
             }
 
@@ -446,34 +455,37 @@ final class ZaptecServiceBusClient implements AutoCloseable {
         }
 
         private void failConnection() {
+            final boolean wasConnected = this.connected;
+            final boolean alreadyFailed = this.failed;
+
             this.connected = false;
             this.failed = true;
 
             if (running) {
                 status = Status.RECONNECTING;
+
+                if (!alreadyFailed) {
+                    if (wasConnected) {
+                        LOG.warn(
+                                "Zaptec AMQP connection lost; reconnect pending");
+                    } else {
+                        LOG.debug(
+                                "Zaptec AMQP connection attempt interrupted");
+                    }
+                }
             }
         }
 
         @Override
         public void onTransportError(Event event) {
-            System.err.println("AMQP transport error: "
-                    + event.getTransport().getCondition().getCondition());
-            var description = event.getTransport()
-                    .getCondition().getDescription();
-
-            if (description != null) {
-                description = description
-                        .replace(credentials.password(), "[redacted]")
-                        .replace(credentials.username(), "[redacted]");
-                System.err.println("AMQP description: " + description);
-            }
+            LOG.debug("Zaptec AMQP transport error");
 
             this.failConnection();
         }
 
         @Override
         public void onTransportClosed(Event event) {
-            System.err.println("AMQP transport closed");
+            LOG.trace("Zaptec AMQP transport closed");
             this.failConnection();
         }
 

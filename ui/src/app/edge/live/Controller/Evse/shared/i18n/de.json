@@ -114,6 +114,39 @@
         },
         "SETTINGS": {
             "ENERGY_LIMIT": "Energielimit"
+        },
+        "ZAPTEC_CLOUD": {
+            "AMQP_ACTIVE": "AMQP verbunden · synchronisiert",
+            "SYNCHRONIZING": "Synchronisierung läuft",
+            "REST_FALLBACK": "REST-Ersatzbetrieb",
+            "REST_ONLY": "REST-Betrieb",
+            "UNHEALTHY": "Kommunikationsstörung",
+            "WAITING": "Warte auf Daten",
+            "LIVE_VALUES": "Live-Messwerte",
+            "POWER": "Ladeleistung",
+            "CHARGER_STATE": "Wallbox-Status",
+            "STATE_DISCONNECTED": "Fahrzeug nicht verbunden",
+            "STATE_CONNECTED": "Fahrzeug verbunden",
+            "STATE_CHARGING": "Ladevorgang aktiv",
+            "STATE_PAUSED": "Ladevorgang pausiert",
+            "ASSIGNED_CURRENT": "Zugewiesener Ladestrom",
+            "CHARGER_LIMIT": "Wallbox-Stromlimit",
+            "INSTALLATION_CURRENT": "Installationsstrom",
+            "TEMPERATURE": "Maximale Temperatur",
+            "COMMUNICATION": "Kommunikationsstatistik",
+            "AMQP_MESSAGES": "AMQP-Nachrichten",
+            "REST_GET": "REST GET",
+            "REST_POST": "REST POST",
+            "REST_AUTH": "REST Auth",
+            "REJECTED": "Verworfene Nachrichten",
+            "REST_ERRORS": "REST-Fehler",
+            "LAST_MESSAGE": "Letzte AMQP-Nachricht",
+            "CHARGER_SNAPSHOT": "Alter Charger-Snapshot",
+            "INSTALLATION_SNAPSHOT": "Alter Installation-Snapshot",
+            "GENERATION": "Verbindungsgeneration",
+            "PHASE_SWITCH_FAILED": "Phasenwechsel fehlgeschlagen",
+            "RESUME_FAILED": "Ladefortsetzung fehlgeschlagen",
+            "SNAPSHOT_INFO": "Bei aktivem AMQP werden REST-Daten nur bei Bedarf abgerufen. Ein hohes Snapshot-Alter ist daher nicht automatisch eine Störung."
         }
     }
 }

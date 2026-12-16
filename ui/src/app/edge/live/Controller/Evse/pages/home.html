@@ -290,6 +290,273 @@
       </div>
     }
 
+
+    @if (isZaptec) {
+      <div class="evse-dashboard">
+        <section class="evse-card zaptec-cloud-card">
+
+          <button type="button"
+            class="zaptec-cloud-toggle"
+            [attr.aria-expanded]="zaptecCloudExpanded"
+            (click)="zaptecCloudExpanded = !zaptecCloudExpanded">
+
+            <ion-icon name="cloud-outline"
+              class="evse-feature-icon"></ion-icon>
+
+            <div class="zaptec-cloud-heading">
+              <strong>Zaptec Cloud</strong>
+
+              <span class="zaptec-connection-status"
+                [class.success]="zaptecStatus.color === 'success'"
+                [class.warning]="zaptecStatus.color === 'warning'"
+                [class.danger]="zaptecStatus.color === 'danger'">
+
+                <ion-icon [name]="zaptecStatus.icon"></ion-icon>
+                {{ ('EVSE_SINGLE.ZAPTEC_CLOUD.' + zaptecStatus.label)
+                    | translate }}
+              </span>
+            </div>
+
+            <ion-icon
+              [name]="zaptecCloudExpanded
+                ? 'chevron-up-outline' : 'chevron-down-outline'">
+            </ion-icon>
+          </button>
+
+          @for (warning of zaptecWarnings; track warning) {
+            <div class="zaptec-warning">
+              <ion-icon name="warning-outline"></ion-icon>
+              {{ ('EVSE_SINGLE.ZAPTEC_CLOUD.' + warning) | translate }}
+            </div>
+          }
+
+          @for (code of zaptecDeviceWarnings; track code) {
+            <div class="zaptec-device-warning">
+              <ion-icon name="warning-outline"></ion-icon>
+
+              <div class="zaptec-device-warning-text">
+                <strong>
+                  {{ zaptecWarningTranslation(code) | translate }}
+                </strong>
+                <small>{{ code }}</small>
+              </div>
+            </div>
+          }
+
+          @if (zaptecCloudExpanded) {
+            <div class="zaptec-cloud-details">
+
+              <div class="zaptec-detail-section">
+                <h3>{{ 'EVSE_SINGLE.ZAPTEC_CLOUD.LIVE_VALUES'
+                    | translate }}</h3>
+
+                <div class="zaptec-phase-grid">
+                  @for (phase of zaptecPhases; track phase) {
+                    <div class="zaptec-phase">
+                      <span>{{ phase }}</span>
+                      <strong>{{ formatZaptecNumber(
+                        zaptecLive['Current' + phase], 1000, 1, 'A')
+                      }}</strong>
+                      <small>{{ formatZaptecNumber(
+                        zaptecLive['Voltage' + phase], 1000, 0, 'V')
+                      }}</small>
+                    </div>
+                  }
+                </div>
+
+                <div class="zaptec-detail-rows">
+                  <div class="evse-status-row">
+                    <span>{{ 'EVSE_SINGLE.ZAPTEC_CLOUD.POWER'
+                        | translate }}</span>
+                    <strong>{{ formatPower(
+                      zaptecLive['ChargePower']) }}</strong>
+                  </div>
+
+                  <div class="evse-status-row">
+                    <span>{{ 'EVSE_SINGLE.ZAPTEC_CLOUD.CHARGER_STATE'
+                        | translate }}</span>
+                    <strong>{{ ('EVSE_SINGLE.ZAPTEC_CLOUD.'
+                        + zaptecChargerStateLabel) | translate }}</strong>
+                  </div>
+
+                  <div class="evse-status-row">
+                    <span>{{ 'EVSE_SINGLE.ZAPTEC_CLOUD.ASSIGNED_CURRENT'
+                        | translate }}</span>
+                    <strong>{{ formatZaptecNumber(
+                      zaptecLive['AssignedCurrent'], 1000, 1, 'A')
+                    }}</strong>
+                  </div>
+
+                  <div class="evse-status-row">
+                    <span>{{ 'EVSE_SINGLE.ZAPTEC_CLOUD.CHARGER_LIMIT'
+                        | translate }}</span>
+                    <strong>{{ formatZaptecNumber(
+                      zaptecLive['MaxChargeCurrent'], 1000, 1, 'A')
+                    }}</strong>
+                  </div>
+
+                  <div class="evse-status-row">
+                    <span>{{ 'EVSE_SINGLE.ZAPTEC_CLOUD.INSTALLATION_CURRENT'
+                        | translate }}</span>
+                    <strong>
+                      {{ formatZaptecNumber(
+                        zaptecLive['InstallationAvailableCurrent'], 1000, 1) }}
+                      /
+                      {{ formatZaptecNumber(
+                        zaptecLive['InstallationMaxCurrent'], 1000, 1, 'A') }}
+                    </strong>
+                  </div>
+
+                  <div class="evse-status-row">
+                    <span>{{ 'EVSE_SINGLE.DASHBOARD.PHASE_MODE'
+                        | translate }}</span>
+                    <strong>
+                      {{ zaptecLive['PhaseMode'] === 1
+                        ? ('EVSE_SINGLE.DASHBOARD.SINGLE_PHASE' | translate)
+                        : zaptecLive['PhaseMode'] === 4
+                          ? ('EVSE_SINGLE.DASHBOARD.THREE_PHASE' | translate)
+                          : '–' }}
+                    </strong>
+                  </div>
+
+                  <div class="evse-status-row">
+                    <span>FinalStopActive</span>
+                    <strong>
+                      {{ asBoolean(zaptecLive['FinalStopActive']) === null
+                        ? '–'
+                        : asBoolean(zaptecLive['FinalStopActive'])
+                          ? ('EVSE_SINGLE.DASHBOARD.ACTIVE' | translate)
+                          : ('EVSE_SINGLE.DASHBOARD.INACTIVE' | translate) }}
+                    </strong>
+                  </div>
+
+                  <div class="evse-status-row">
+                    <span>{{ 'EVSE_SINGLE.ZAPTEC_CLOUD.TEMPERATURE'
+                        | translate }}</span>
+                    <strong>{{ formatZaptecNumber(
+                      zaptecLive['TemperatureMax'], 1, 1, '°C')
+                    }}</strong>
+                  </div>
+                </div>
+              </div>
+
+              <div class="zaptec-detail-section">
+                <h3>{{ 'EVSE_SINGLE.ZAPTEC_CLOUD.COMMUNICATION'
+                    | translate }}</h3>
+
+                <div class="zaptec-counter-grid">
+                  @for (counter of zaptecCounters; track counter.channel) {
+                    <div class="zaptec-counter">
+                      <span>{{ ('EVSE_SINGLE.ZAPTEC_CLOUD.'
+                        + counter.label) | translate }}</span>
+                      <strong>{{ formatZaptecNumber(
+                        zaptecLive[counter.channel]) }}</strong>
+                    </div>
+                  }
+                </div>
+
+                <div class="zaptec-detail-rows">
+                  <div class="evse-status-row">
+                    <span>{{ 'EVSE_SINGLE.ZAPTEC_CLOUD.LAST_MESSAGE'
+                        | translate }}</span>
+                    <strong>{{ formatZaptecAge(
+                      zaptecLive['LastServiceBusMessageAge']) }}</strong>
+                  </div>
+
+                  <div class="evse-status-row">
+                    <span>{{ 'EVSE_SINGLE.ZAPTEC_CLOUD.CHARGER_SNAPSHOT'
+                        | translate }}</span>
+                    <strong>{{ formatZaptecAge(
+                      zaptecLive['LastChargerSnapshotAge']) }}</strong>
+                  </div>
+
+                  <div class="evse-status-row">
+                    <span>{{ 'EVSE_SINGLE.ZAPTEC_CLOUD.INSTALLATION_SNAPSHOT'
+                        | translate }}</span>
+                    <strong>{{ formatZaptecAge(
+                      zaptecLive['LastInstallationSnapshotAge']) }}</strong>
+                  </div>
+
+                  <div class="evse-status-row">
+                    <span>{{ 'EVSE_SINGLE.ZAPTEC_CLOUD.GENERATION'
+                        | translate }}</span>
+                    <strong>{{ formatZaptecNumber(
+                      zaptecLive['ServiceBusConnectionGeneration']) }}</strong>
+                  </div>
+                </div>
+
+                <div class="zaptec-diagnostic-section">
+                  <h3>{{ 'EVSE_SINGLE.ZAPTEC_CLOUD.WARNINGS_TITLE'
+                      | translate }}</h3>
+
+                  @if (!zaptecWarningsKnown) {
+                    <div class="zaptec-diagnostic-status">
+                      <ion-icon name="help-circle-outline"></ion-icon>
+                      {{ 'EVSE_SINGLE.ZAPTEC_CLOUD.WARNINGS_UNKNOWN'
+                          | translate }}
+                    </div>
+                  } @else if (zaptecDeviceWarnings.length === 0) {
+                    <div class="zaptec-diagnostic-status clear">
+                      <ion-icon name="checkmark-circle-outline">
+                      </ion-icon>
+                      {{ 'EVSE_SINGLE.ZAPTEC_CLOUD.WARNINGS_NONE'
+                          | translate }}
+                    </div>
+                  }
+
+                  <div class="zaptec-detail-rows">
+
+                    <div class="evse-status-row">
+                      <span>{{ 'EVSE_SINGLE.ZAPTEC_CLOUD.WARNING_MASK'
+                          | translate }}</span>
+                      <strong class="zaptec-raw-value">
+                        {{ formatZaptecRaw(
+                            zaptecLive['WarningMask']) }}
+                      </strong>
+                    </div>
+
+                    <div class="evse-status-row">
+                      <span>{{ 'EVSE_SINGLE.ZAPTEC_CLOUD.NOTIFICATION_MASK'
+                          | translate }}</span>
+                      <strong class="zaptec-raw-value">
+                        {{ formatZaptecRaw(
+                            zaptecLive['NotificationMask']) }}
+                      </strong>
+                    </div>
+
+                    <div class="evse-status-row">
+                      <span>{{ 'EVSE_SINGLE.ZAPTEC_CLOUD.MID_FAULT_FLAGS'
+                          | translate }}</span>
+                      <strong class="zaptec-raw-value">
+                        {{ formatZaptecRaw(
+                            zaptecLive['MidFaultFlags']) }}
+                      </strong>
+                    </div>
+
+                    <div class="evse-status-row">
+                      <span>{{ 'EVSE_SINGLE.ZAPTEC_CLOUD.CLOUD_CONNECTION_STATUS'
+                          | translate }}</span>
+                      <strong class="zaptec-raw-value">
+                        {{ formatZaptecRaw(
+                            zaptecLive['CloudConnectionStatus']) }}
+                      </strong>
+                    </div>
+
+                  </div>
+                </div>
+
+                <p class="evse-muted zaptec-note">
+                  {{ 'EVSE_SINGLE.ZAPTEC_CLOUD.SNAPSHOT_INFO'
+                      | translate }}
+                </p>
+              </div>
+
+            </div>
+          }
+        </section>
+      </div>
+    }
+
     </div>
     </div>
 

@@ -358,6 +358,7 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
             return;
         }
 
+        this.clearDiagnosticTelemetry();
         this.chargeEndRefreshDueAt = 0L;
         this.observationCache.clear();
         this.synchronizedConnectionGeneration = -1L;
@@ -411,6 +412,7 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
     private synchronized void invalidateServiceBusSynchronization(
             int stateId) {
 
+        this.clearDiagnosticTelemetry();
         this.chargeEndRefreshDueAt = 0L;
         this.synchronizedConnectionGeneration = -1L;
         this.synchronizationRevision++;
@@ -1341,6 +1343,77 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
      * Apply telemetry independently of its transport source.
      * Never confirm control writes from this method.
      */
+    /**
+     * Publish diagnostic warnings without affecting charging control.
+     */
+    private void applyWarningTelemetry(String value) {
+        try {
+            var warnings =
+                    ZaptecDiagnosticDecoder.decodeWarnings(value);
+
+            this.channel(
+                    EvseChargePointZaptec.ChannelId.WARNING_MASK)
+                    .setNextValue(warnings.rawMask());
+
+            this.channel(
+                    EvseChargePointZaptec.ChannelId.WARNING_CODES)
+                    .setNextValue(String.join(",", warnings.names()));
+
+            this.channel(
+                    EvseChargePointZaptec.ChannelId.WARNING_COUNT)
+                    .setNextValue(warnings.names().size());
+
+            this.channel(
+                    EvseChargePointZaptec.ChannelId.WARNINGS_ACTIVE)
+                    .setNextValue(warnings.hasWarnings());
+
+            this.channel(
+                    EvseChargePointZaptec.ChannelId.WARNINGS_KNOWN)
+                    .setNextValue(true);
+
+        } catch (IllegalArgumentException e) {
+            this.clearWarningTelemetry();
+        }
+    }
+
+    private void clearWarningTelemetry() {
+        this.channel(
+                EvseChargePointZaptec.ChannelId.WARNING_MASK)
+                .setNextValue(null);
+
+        this.channel(
+                EvseChargePointZaptec.ChannelId.WARNING_CODES)
+                .setNextValue(null);
+
+        this.channel(
+                EvseChargePointZaptec.ChannelId.WARNING_COUNT)
+                .setNextValue(null);
+
+        this.channel(
+                EvseChargePointZaptec.ChannelId.WARNINGS_ACTIVE)
+                .setNextValue(null);
+
+        this.channel(
+                EvseChargePointZaptec.ChannelId.WARNINGS_KNOWN)
+                .setNextValue(false);
+    }
+
+    private void clearDiagnosticTelemetry() {
+        this.clearWarningTelemetry();
+
+        this.channel(
+                EvseChargePointZaptec.ChannelId.NOTIFICATION_MASK)
+                .setNextValue(null);
+
+        this.channel(
+                EvseChargePointZaptec.ChannelId.MID_FAULT_FLAGS)
+                .setNextValue(null);
+
+        this.channel(
+                EvseChargePointZaptec.ChannelId.CLOUD_CONNECTION_STATUS)
+                .setNextValue(null);
+    }
+
     private void applyTelemetry(int stateId, String value) {
         try {
             switch (stateId) {
@@ -1404,6 +1477,20 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                     this.channel(ElectricityMeter.ChannelId.ACTIVE_POWER)
                             .setNextValue(Math.round(power));
                 }
+                case 803 -> this.channel(
+                        EvseChargePointZaptec.ChannelId.NOTIFICATION_MASK)
+                        .setNextValue(value);
+
+                case 804 -> this.applyWarningTelemetry(value);
+
+                case 810 -> this.channel(
+                        EvseChargePointZaptec.ChannelId.CLOUD_CONNECTION_STATUS)
+                        .setNextValue(value);
+
+                case 816 -> this.channel(
+                        EvseChargePointZaptec.ChannelId.MID_FAULT_FLAGS)
+                        .setNextValue(value);
+
                 case 808 -> {
                     this.channel(EvseChargePointZaptec.ChannelId.DIAGNOSTIC_INFO).setNextValue(value);
                     var cp = CP.matcher(value);

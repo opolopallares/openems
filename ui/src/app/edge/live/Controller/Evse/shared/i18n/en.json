@@ -114,6 +114,39 @@
         },
         "SETTINGS": {
             "ENERGY_LIMIT": "Energy limit"
+        },
+        "ZAPTEC_CLOUD": {
+            "AMQP_ACTIVE": "AMQP connected · synchronized",
+            "SYNCHRONIZING": "Synchronizing",
+            "REST_FALLBACK": "REST fallback",
+            "REST_ONLY": "REST operation",
+            "UNHEALTHY": "Communication failure",
+            "WAITING": "Waiting for data",
+            "LIVE_VALUES": "Live measurements",
+            "POWER": "Charging power",
+            "CHARGER_STATE": "Charger status",
+            "STATE_DISCONNECTED": "Vehicle disconnected",
+            "STATE_CONNECTED": "Vehicle connected",
+            "STATE_CHARGING": "Charging",
+            "STATE_PAUSED": "Charging paused",
+            "ASSIGNED_CURRENT": "Assigned charging current",
+            "CHARGER_LIMIT": "Charger current limit",
+            "INSTALLATION_CURRENT": "Installation current",
+            "TEMPERATURE": "Maximum temperature",
+            "COMMUNICATION": "Communication statistics",
+            "AMQP_MESSAGES": "AMQP messages",
+            "REST_GET": "REST GET",
+            "REST_POST": "REST POST",
+            "REST_AUTH": "REST Auth",
+            "REJECTED": "Rejected messages",
+            "REST_ERRORS": "REST errors",
+            "LAST_MESSAGE": "Last AMQP message",
+            "CHARGER_SNAPSHOT": "Charger snapshot age",
+            "INSTALLATION_SNAPSHOT": "Installation snapshot age",
+            "GENERATION": "Connection generation",
+            "PHASE_SWITCH_FAILED": "Phase switching failed",
+            "RESUME_FAILED": "Failed to resume charging",
+            "SNAPSHOT_INFO": "With AMQP active, REST data is retrieved on demand. An old snapshot does not necessarily indicate a communication failure."
         }
     }
 }

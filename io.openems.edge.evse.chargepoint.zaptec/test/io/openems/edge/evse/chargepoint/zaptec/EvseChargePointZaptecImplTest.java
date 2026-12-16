@@ -2,6 +2,8 @@ package io.openems.edge.evse.chargepoint.zaptec;
 
 import static io.openems.common.test.TestUtils.createDummyClock;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.time.temporal.ChronoUnit;
@@ -521,6 +523,235 @@ class EvseChargePointZaptecImplTest {
                     "Unexpected polling after reconnect");
 
 
+
+            assertTrue(sut.isRestCommunicationHealthy());
+            assertTrue(zaptec.writes.isEmpty());
+            assertTrue(zaptec.chargerWrites.isEmpty());
+
+        } finally {
+            sut.deactivate();
+        }
+    }
+
+    @Test
+    void testServiceBusWarningTelemetry() throws Exception {
+
+        final var clock = createDummyClock();
+
+        final var http = DummyBridgeHttpBundle.of(
+                DummyBridgeHttpFactory.dummyBridgeHttpExecutor(
+                        clock, false));
+
+        final var zaptec = new SimulatedZaptec();
+        zaptec.register(http);
+
+        final var sut = new AmqpTestChargePoint();
+
+        final var test = new ComponentTest(sut)
+                .addReference("componentManager",
+                        new DummyComponentManager(clock))
+                .addReference("httpBridgeFactory", http.factory())
+                .activate(MyConfig.create()
+                        .setId("evseChargePoint0")
+                        .setUsername("test-user")
+                        .setPassword("test-password")
+                        .setChargerId("test-charger")
+                        .setInstallationId("test-installation")
+                        .setReadOnly(false)
+                        .setStartWithExternalControl(true)
+                        .setPhaseSwitchEnabled(true)
+                        .setMaxCurrent(16)
+                        .setEnableServiceBus(true)
+                        .setServiceBusHost("test.invalid")
+                        .setServiceBusTopic("test-topic")
+                        .setServiceBusSubscription("default")
+                        .setServiceBusUsername("test-user")
+                        .setServiceBusPassword("test-password")
+                        .build());
+
+        final java.util.function.IntConsumer advance = seconds -> {
+            clock.leap(seconds, ChronoUnit.SECONDS);
+
+            sut.handleEvent(new Event(
+                    EdgeEventConstants.TOPIC_CYCLE_BEFORE_PROCESS_IMAGE,
+                    java.util.Map.of()));
+
+            for (int i = 0; i < 10; i++) {
+                http.runTasksImmediately();
+            }
+        };
+
+        try {
+            final var warningMask = sut.channel(
+                    EvseChargePointZaptec.ChannelId.WARNING_MASK);
+
+            final var warningCodes = sut.channel(
+                    EvseChargePointZaptec.ChannelId.WARNING_CODES);
+
+            final var warningCount = sut.channel(
+                    EvseChargePointZaptec.ChannelId.WARNING_COUNT);
+
+            final var warningsActive = sut.channel(
+                    EvseChargePointZaptec.ChannelId.WARNINGS_ACTIVE);
+
+            final var warningsKnown = sut.channel(
+                    EvseChargePointZaptec.ChannelId.WARNINGS_KNOWN);
+
+            // 1. Missing warning observation is not a confirmed zero.
+            advance.accept(301);
+            test.next(new TestCase());
+
+            assertFalse(Boolean.TRUE.equals(
+                    warningsKnown.value().get()));
+
+            assertNull(warningMask.value().get());
+
+            // 2. Initial REST snapshot contains an active warning.
+            var states = com.google.gson.JsonParser
+                    .parseString(CHARGER_STATE)
+                    .getAsJsonArray();
+
+            var warning = new com.google.gson.JsonObject();
+            warning.addProperty("StateId", 804);
+            warning.addProperty("ValueAsString", "16");
+            warning.addProperty("Timestamp",
+                    "2026-12-08T12:05:00Z");
+
+            states.add(warning);
+            zaptec.chargerState = states.toString();
+
+            sut.bus.connect();
+
+            advance.accept(10);
+            test.next(new TestCase());
+
+            advance.accept(10);
+            test.next(new TestCase());
+
+            assertTrue(sut.isRestCommunicationHealthy());
+
+            assertEquals("16", warningMask.value().get());
+            assertEquals("MAX_SESSION_RESTART",
+                    warningCodes.value().get());
+
+            assertEquals(1, warningCount.value().get());
+            assertEquals(true, warningsKnown.value().get());
+            assertEquals(true, warningsActive.value().get());
+
+            final long chargerBaseline =
+                    countChargerGets(zaptec);
+
+            final long installationBaseline =
+                    countInstallationGets(zaptec);
+
+            // 3. Multiple simultaneous AMQP warnings.
+            sut.bus.emit(804, "18",
+                    "2026-12-08T12:06:00Z");
+
+            advance.accept(10);
+            test.next(new TestCase());
+
+            assertEquals("18", warningMask.value().get());
+            assertEquals("TEMPERATURE,MAX_SESSION_RESTART",
+                    warningCodes.value().get());
+
+            assertEquals(2, warningCount.value().get());
+
+            // 4. High warning bits must retain exact precision.
+            sut.bus.emit(804, "72057594037927937",
+                    "2026-12-08T12:06:10Z");
+
+            advance.accept(10);
+            test.next(new TestCase());
+
+            assertEquals("72057594037927937",
+                    warningMask.value().get());
+
+            assertEquals("HUMIDITY,MID_STORAGE_ERROR_GO_GO2",
+                    warningCodes.value().get());
+
+            // 5. Explicit zero clears all warnings.
+            sut.bus.emit(804, "0",
+                    "2026-12-08T12:06:20Z");
+
+            advance.accept(10);
+            test.next(new TestCase());
+
+            assertEquals("0", warningMask.value().get());
+            assertEquals(0, warningCount.value().get());
+            assertEquals(false, warningsActive.value().get());
+            assertEquals(true, warningsKnown.value().get());
+
+            // 6. Delayed older observation must be ignored.
+            sut.bus.emit(804, "16",
+                    "2026-12-08T12:06:15Z");
+
+            advance.accept(10);
+            test.next(new TestCase());
+
+            assertEquals("0", warningMask.value().get());
+            assertEquals(false, warningsActive.value().get());
+
+            // 7. Malformed diagnostics must not affect control.
+            sut.bus.emit(804, "invalid",
+                    "2026-12-08T12:06:30Z");
+
+            advance.accept(10);
+            test.next(new TestCase());
+
+            assertEquals(false, warningsKnown.value().get());
+            assertNull(warningMask.value().get());
+            assertNull(warningsActive.value().get());
+
+            assertTrue(sut.isRestCommunicationHealthy());
+
+            // 8. Unknown bits must remain visible.
+            sut.bus.emit(804, "16400",
+                    "2026-12-08T12:06:40Z");
+
+            advance.accept(10);
+            test.next(new TestCase());
+
+            assertEquals("MAX_SESSION_RESTART,UNKNOWN_BIT_14",
+                    warningCodes.value().get());
+
+            assertEquals(2, warningCount.value().get());
+
+            // Diagnostics must not trigger extra REST requests.
+            assertEquals(chargerBaseline,
+                    countChargerGets(zaptec));
+
+            assertEquals(installationBaseline,
+                    countInstallationGets(zaptec));
+
+            // 9. Reconnect without warning data.
+            zaptec.chargerState = CHARGER_STATE;
+
+            sut.bus.disconnect();
+
+            advance.accept(10);
+            test.next(new TestCase());
+
+            sut.bus.connect();
+
+            advance.accept(10);
+            test.next(new TestCase());
+
+            advance.accept(10);
+            test.next(new TestCase());
+
+            assertEquals(false, warningsKnown.value().get());
+            assertNull(warningMask.value().get());
+
+            // 10. Fresh warning data after reconnect.
+            sut.bus.emit(804, "0",
+                    "2026-12-08T12:10:00Z");
+
+            advance.accept(10);
+            test.next(new TestCase());
+
+            assertEquals(true, warningsKnown.value().get());
+            assertEquals(false, warningsActive.value().get());
 
             assertTrue(sut.isRestCommunicationHealthy());
             assertTrue(zaptec.writes.isEmpty());

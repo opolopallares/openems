@@ -489,3 +489,250 @@
     }
   }
 }
+
+
+/* Zaptec Cloud diagnostics */
+
+.zaptec-cloud-toggle {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    width: 100%;
+    padding: 0;
+    background: transparent;
+    color: var(--ion-text-color);
+    font-family: inherit;
+    text-align: left;
+    cursor: pointer;
+
+    &:focus-visible {
+        outline: 2px solid var(--evse-accent);
+        outline-offset: 6px;
+        border-radius: 6px;
+    }
+
+    > ion-icon:last-child {
+        font-size: 20px;
+        color: var(--evse-muted);
+    }
+}
+
+.zaptec-cloud-heading {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    gap: 7px;
+    min-width: 0;
+
+    > strong {
+        font-size: 17px;
+        font-weight: 600;
+    }
+}
+
+.zaptec-connection-status {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--evse-muted);
+
+    ion-icon {
+        font-size: 17px;
+        flex-shrink: 0;
+    }
+
+    &.success {
+        color: var(--ion-color-success-shade);
+    }
+
+    &.warning {
+        color: var(--ion-color-warning-shade);
+    }
+
+    &.danger {
+        color: var(--ion-color-danger);
+    }
+}
+
+.zaptec-cloud-details {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 24px;
+    margin-top: 20px;
+    padding-top: 18px;
+    border-top: 1px solid var(--evse-border);
+}
+
+.zaptec-detail-section {
+    min-width: 0;
+
+    h3 {
+        font-size: 14px;
+        font-weight: 600;
+        margin: 0 0 14px;
+    }
+}
+
+.zaptec-phase-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+}
+
+.zaptec-phase,
+.zaptec-counter {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    min-width: 0;
+    padding: 12px;
+    border-radius: 12px;
+    background: rgba(var(--ion-text-color-rgb, 128, 128, 128), 0.045);
+
+    span, small {
+        color: var(--evse-muted);
+        font-size: 12px;
+        overflow-wrap: anywhere;
+    }
+
+    strong {
+        font-size: 20px;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+        overflow-wrap: anywhere;
+    }
+}
+
+.zaptec-phase {
+    text-align: center;
+
+    strong {
+        color: var(--evse-accent);
+    }
+}
+
+.zaptec-counter-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+}
+
+.zaptec-detail-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 13px;
+    margin-top: 18px;
+}
+
+.zaptec-warning {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 12px;
+    font-size: 13px;
+    color: var(--ion-color-warning-shade);
+}
+
+.zaptec-note {
+    margin: 16px 0 0;
+    line-height: 1.5;
+}
+
+@media (max-width: 420px) {
+    .zaptec-phase {
+        padding: 10px 5px;
+
+        strong {
+            font-size: 17px;
+        }
+    }
+}
+
+@container (min-width: 1000px) {
+    .evse-dashboard-layout:has(.evse-control-card):has(.tou-card) {
+        .zaptec-cloud-card {
+            grid-column: 1 / -1;
+            grid-row: 3;
+        }
+
+        .zaptec-cloud-details {
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 32px;
+        }
+
+        .zaptec-counter-grid {
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+        }
+    }
+}
+
+
+/* Zaptec device warnings */
+
+.zaptec-device-warning {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    margin-top: 12px;
+    padding: 12px;
+    border-radius: 10px;
+    background: rgba(var(--ion-color-warning-rgb), 0.09);
+
+    > ion-icon {
+        flex-shrink: 0;
+        font-size: 21px;
+        color: var(--ion-color-warning-shade);
+    }
+}
+
+.zaptec-device-warning-text {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 0;
+
+    strong {
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--ion-text-color);
+    }
+
+    small {
+        font-size: 11px;
+        color: var(--evse-muted);
+        overflow-wrap: anywhere;
+    }
+}
+
+.zaptec-diagnostic-section {
+    margin-top: 22px;
+    padding-top: 18px;
+    border-top: 1px solid var(--evse-border);
+}
+
+.zaptec-diagnostic-status {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    color: var(--evse-muted);
+
+    ion-icon {
+        flex-shrink: 0;
+        font-size: 18px;
+    }
+
+    &.clear {
+        color: var(--ion-color-success-shade);
+    }
+}
+
+.zaptec-raw-value {
+    min-width: 0;
+    max-width: 55%;
+    text-align: right;
+    overflow-wrap: anywhere;
+    font-variant-numeric: tabular-nums;
+    font-size: 12px;
+}

@@ -137,6 +137,240 @@ export class ModalComponent extends AbstractModal {
             }) + " kW"
             : Math.round(power) + " W";
     }
+
+    protected zaptecCloudExpanded = false;
+    protected zaptecLive: Record<string, any> = {};
+
+    protected readonly zaptecPhases = ["L1", "L2", "L3"];
+
+    protected readonly zaptecCounters = [
+        { channel: "ServiceBusReceivedMessages", label: "AMQP_MESSAGES" },
+        { channel: "RestGetCount", label: "REST_GET" },
+        { channel: "RestPostCount", label: "REST_POST" },
+        { channel: "RestAuthCount", label: "REST_AUTH" },
+        { channel: "ServiceBusRejectedMessages", label: "REJECTED" },
+        { channel: "RestErrorCount", label: "REST_ERRORS" },
+    ];
+
+    private readonly zaptecChannels = [
+        "TelemetryMode",
+        "ServiceBusConnected",
+        "ServiceBusSynchronized",
+        "ServiceBusConnectionGeneration",
+        "ServiceBusReceivedMessages",
+        "ServiceBusRejectedMessages",
+        "RestGetCount",
+        "RestPostCount",
+        "RestAuthCount",
+        "RestErrorCount",
+        "LastChargerSnapshotAge",
+        "LastInstallationSnapshotAge",
+        "LastServiceBusMessageAge",
+        "RestCommunicationHealthy",
+        "ChargerState",
+        "ChargePower",
+        "CurrentL1", "CurrentL2", "CurrentL3",
+        "VoltageL1", "VoltageL2", "VoltageL3",
+        "AssignedCurrent",
+        "MaxChargeCurrent",
+        "InstallationAvailableCurrent",
+        "InstallationMaxCurrent",
+        "InstallationAvailableCurrentL1",
+        "InstallationAvailableCurrentL2",
+        "InstallationAvailableCurrentL3",
+        "PhaseMode",
+        "FinalStopActive",
+        "PhaseSwitchPending",
+        "PhaseSwitchFailed",
+        "ResumeFailed",
+        "TemperatureMax",
+        "WarningMask",
+        "WarningCodes",
+        "WarningCount",
+        "WarningsActive",
+        "WarningsKnown",
+        "NotificationMask",
+        "MidFaultFlags",
+        "CloudConnectionStatus",
+    ];
+
+    protected get isZaptec(): boolean {
+        return this.chargePointComponent?.factoryId
+            === "Evse.ChargePoint.Zaptec";
+    }
+
+    protected get zaptecStatus(): {
+        label: string;
+        color: string;
+        icon: string;
+    } {
+        const mode = this.zaptecLive["TelemetryMode"];
+
+        if (this.asBoolean(
+                this.zaptecLive["RestCommunicationHealthy"]) === false) {
+            return {
+                label: "UNHEALTHY",
+                color: "danger",
+                icon: "alert-circle-outline",
+            };
+        }
+
+        switch (mode) {
+            case "AMQP_ACTIVE":
+                if (this.asBoolean(
+                        this.zaptecLive["ServiceBusConnected"]) === true
+                        && this.asBoolean(
+                            this.zaptecLive["ServiceBusSynchronized"]) === true) {
+                    return {
+                        label: "AMQP_ACTIVE",
+                        color: "success",
+                        icon: "checkmark-circle-outline",
+                    };
+                }
+                return {
+                    label: "SYNCHRONIZING",
+                    color: "warning",
+                    icon: "sync-outline",
+                };
+
+            case "SYNCHRONIZING":
+                return {
+                    label: "SYNCHRONIZING",
+                    color: "warning",
+                    icon: "sync-outline",
+                };
+
+            case "REST_FALLBACK":
+                return {
+                    label: "REST_FALLBACK",
+                    color: "warning",
+                    icon: "swap-horizontal-outline",
+                };
+
+            case "REST_ONLY":
+                return {
+                    label: "REST_ONLY",
+                    color: "medium",
+                    icon: "cloud-outline",
+                };
+
+            default:
+                return {
+                    label: "WAITING",
+                    color: "medium",
+                    icon: "time-outline",
+                };
+        }
+    }
+
+    protected get zaptecWarningsKnown(): boolean {
+        return this.asBoolean(
+            this.zaptecLive["WarningsKnown"]) === true;
+    }
+
+    protected get zaptecDeviceWarnings(): string[] {
+        if (!this.zaptecWarningsKnown) {
+            return [];
+        }
+
+        const codes = this.zaptecLive["WarningCodes"];
+
+        if (typeof codes !== "string" || !codes.trim()) {
+            return [];
+        }
+
+        return [...new Set(
+            codes.split(",")
+                .map(code => code.trim())
+                .filter(code => code.length > 0)
+        )];
+    }
+
+    protected zaptecWarningTranslation(code: string): string {
+        const prefix = "EVSE_SINGLE.ZAPTEC_CLOUD.";
+
+        return code.startsWith("UNKNOWN_BIT_")
+            ? prefix + "UNKNOWN_WARNING"
+            : prefix + "WARNING_CODES." + code;
+    }
+
+    protected formatZaptecRaw(value: unknown): string {
+        return value == null || value === ""
+            ? "–"
+            : String(value);
+    }
+
+    protected get zaptecWarnings(): string[] {
+        const warnings: string[] = [];
+
+        if (this.asBoolean(
+                this.zaptecLive["PhaseSwitchFailed"]) === true) {
+            warnings.push("PHASE_SWITCH_FAILED");
+        }
+
+        if (this.asBoolean(
+                this.zaptecLive["ResumeFailed"]) === true) {
+            warnings.push("RESUME_FAILED");
+        }
+
+        return warnings;
+    }
+
+    protected formatZaptecNumber(
+        value: unknown,
+        divisor = 1,
+        digits = 0,
+        unit = "",
+    ): string {
+        if (value == null || value === "") {
+            return "–";
+        }
+
+        const number = Number(value);
+
+        if (!Number.isFinite(number)) {
+            return "–";
+        }
+
+        return (number / divisor).toLocaleString(undefined, {
+            minimumFractionDigits: digits,
+            maximumFractionDigits: digits,
+        }) + (unit ? " " + unit : "");
+    }
+
+    protected formatZaptecAge(value: unknown): string {
+        if (value == null || value === "") {
+            return "–";
+        }
+
+        const seconds = Number(value);
+
+        if (!Number.isFinite(seconds) || seconds < 0) {
+            return "–";
+        }
+
+        if (seconds < 60) {
+            return Math.floor(seconds) + " s";
+        }
+
+        if (seconds < 3600) {
+            return Math.floor(seconds / 60) + " min";
+        }
+
+        return Math.floor(seconds / 3600) + " h "
+            + Math.floor(seconds % 3600 / 60) + " min";
+    }
+
+    protected get zaptecChargerStateLabel(): string {
+        switch (Number(this.zaptecLive["ChargerState"])) {
+            case 1: return "STATE_DISCONNECTED";
+            case 2: return "STATE_CONNECTED";
+            case 3: return "STATE_CHARGING";
+            case 5: return "STATE_PAUSED";
+            default: return "WAITING";
+        }
+    }
+
     protected savingTouBudget = false;
 
     protected budgetLive: Record<string, any> = {};
@@ -241,6 +475,12 @@ export class ModalComponent extends AbstractModal {
                 this.tibberComponent!.id, c)));
         }
 
+        if (this.isZaptec && this.chargePointComponent) {
+            channels.push(...this.zaptecChannels.map(
+                c => new ChannelAddress(
+                    this.chargePointComponent!.id, c)));
+        }
+
         if (!this.handover || !this.component) return channels;
 
         channels.push(...["_PropertyMode", "ActiveOwner",
@@ -249,9 +489,6 @@ export class ModalComponent extends AbstractModal {
             "EffectivePvBudget"]
             .map(c => new ChannelAddress(this.handover!.id, c)));
         channels.push(new ChannelAddress(this.component.id, "_PropertyMode"));
-        if (this.chargePointComponent?.factoryId === "Evse.ChargePoint.Zaptec") {
-            channels.push(new ChannelAddress(this.chargePointComponent.id, "PhaseMode"));
-        }
         return channels;
     }
 
@@ -297,6 +534,16 @@ export class ModalComponent extends AbstractModal {
                     key === "TouBudgetValid" || key === "TouBudgetActive"
                         ? this.asBoolean(value)
                         : value;
+            }
+        }
+
+        this.zaptecLive = {};
+
+        if (this.isZaptec && this.chargePointComponent) {
+            const prefix = this.chargePointComponent.id + "/";
+
+            for (const key of this.zaptecChannels) {
+                this.zaptecLive[key] = values[prefix + key] ?? null;
             }
         }
 

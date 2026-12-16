@@ -77,6 +77,7 @@ final class ZaptecServiceBusClient implements AutoCloseable {
     private volatile boolean running;
     private volatile Reactor reactor;
     private volatile long receivedMessages;
+    private volatile long lastMessageReceivedAt;
     private volatile long rejectedMessages;
 
     private Thread worker;
@@ -114,6 +115,10 @@ final class ZaptecServiceBusClient implements AutoCloseable {
 
     long getReceivedMessages() {
         return this.receivedMessages;
+    }
+
+    long getLastMessageReceivedAt() {
+        return this.lastMessageReceivedAt;
     }
 
     long getRejectedMessages() {
@@ -424,6 +429,7 @@ final class ZaptecServiceBusClient implements AutoCloseable {
             }
 
             observationConsumer.accept(observation);
+            lastMessageReceivedAt = System.currentTimeMillis();
             receivedMessages++;
         }
 

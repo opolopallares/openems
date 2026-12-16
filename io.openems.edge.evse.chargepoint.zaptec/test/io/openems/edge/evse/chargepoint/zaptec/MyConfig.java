@@ -16,6 +16,12 @@ public class MyConfig extends AbstractComponentConfig implements Config {
         private String password = "";
         private String chargerId = "";
         private String installationId = "";
+        private boolean enableServiceBus = false;
+        private String serviceBusHost = "";
+        private String serviceBusTopic = "";
+        private String serviceBusSubscription = "default";
+        private String serviceBusUsername = "";
+        private String serviceBusPassword = "";
         private int pollingIntervalSeconds = 10;
         private int currentUpdateIntervalSeconds = 120;
         private int phaseSwitchIntervalSeconds = 300;
@@ -126,6 +132,36 @@ public class MyConfig extends AbstractComponentConfig implements Config {
             return this;
         }
 
+        public Builder setEnableServiceBus(boolean enableServiceBus) {
+            this.enableServiceBus = enableServiceBus;
+            return this;
+        }
+
+        public Builder setServiceBusHost(String serviceBusHost) {
+            this.serviceBusHost = serviceBusHost;
+            return this;
+        }
+
+        public Builder setServiceBusTopic(String serviceBusTopic) {
+            this.serviceBusTopic = serviceBusTopic;
+            return this;
+        }
+
+        public Builder setServiceBusSubscription(String serviceBusSubscription) {
+            this.serviceBusSubscription = serviceBusSubscription;
+            return this;
+        }
+
+        public Builder setServiceBusUsername(String serviceBusUsername) {
+            this.serviceBusUsername = serviceBusUsername;
+            return this;
+        }
+
+        public Builder setServiceBusPassword(String serviceBusPassword) {
+            this.serviceBusPassword = serviceBusPassword;
+            return this;
+        }
+
         public MyConfig build() {
             return new MyConfig(this);
         }
@@ -185,6 +221,36 @@ public class MyConfig extends AbstractComponentConfig implements Config {
     @Override
     public String installationId() {
         return this.builder.installationId;
+    }
+
+    @Override
+    public boolean enableServiceBus() {
+        return this.builder.enableServiceBus;
+    }
+
+    @Override
+    public String serviceBusHost() {
+        return this.builder.serviceBusHost;
+    }
+
+    @Override
+    public String serviceBusTopic() {
+        return this.builder.serviceBusTopic;
+    }
+
+    @Override
+    public String serviceBusSubscription() {
+        return this.builder.serviceBusSubscription;
+    }
+
+    @Override
+    public String serviceBusUsername() {
+        return this.builder.serviceBusUsername;
+    }
+
+    @Override
+    public String serviceBusPassword() {
+        return this.builder.serviceBusPassword;
     }
 
     @Override

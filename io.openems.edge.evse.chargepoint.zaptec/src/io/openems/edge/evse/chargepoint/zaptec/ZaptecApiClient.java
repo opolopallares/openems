@@ -4,6 +4,7 @@ import java.time.Instant;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.atomic.AtomicLong;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
@@ -24,6 +25,36 @@ public class ZaptecApiClient {
     private volatile String accessToken;
     private volatile Instant tokenExpiresAt = Instant.EPOCH;
     private CompletableFuture<String> pendingLogin;
+
+    private final AtomicLong restGetCount = new AtomicLong();
+    private final AtomicLong restPostCount = new AtomicLong();
+    private final AtomicLong restAuthCount = new AtomicLong();
+    private final AtomicLong restErrorCount = new AtomicLong();
+
+    public long getRestGetCount() {
+        return this.restGetCount.get();
+    }
+
+    public long getRestPostCount() {
+        return this.restPostCount.get();
+    }
+
+    public long getRestAuthCount() {
+        return this.restAuthCount.get();
+    }
+
+    public long getRestErrorCount() {
+        return this.restErrorCount.get();
+    }
+
+    private <T> CompletableFuture<T> trackResult(
+            CompletableFuture<T> future) {
+        return future.whenComplete((result, error) -> {
+            if (error != null) {
+                this.restErrorCount.incrementAndGet();
+            }
+        });
+    }
 
     public ZaptecApiClient(BridgeHttp http, String username,
             String password, String chargerId, int timeoutSeconds) {
@@ -57,7 +88,10 @@ public class ZaptecApiClient {
                 .setReadTimeout(this.timeoutMs)
                 .build();
 
-        var login = this.http.requestJson(endpoint).thenApply(response -> {
+        this.restAuthCount.incrementAndGet();
+
+        var login = this.trackResult(
+                this.http.requestJson(endpoint).thenApply(response -> {
             if (response.status() != HttpStatus.OK) {
                 throw new CompletionException(
                         new IllegalStateException("Zaptec OAuth failed"));
@@ -72,7 +106,7 @@ public class ZaptecApiClient {
                     .plusSeconds(Math.max(1, expiresIn - 60));
 
             return token;
-        });
+        }));
 
         this.pendingLogin = login;
         login.whenComplete((result, error) -> {
@@ -95,7 +129,9 @@ public class ZaptecApiClient {
                     .setReadTimeout(this.timeoutMs)
                     .build();
 
-            return this.http.requestJson(endpoint).thenApply(response -> {
+            this.restGetCount.incrementAndGet();
+            return this.trackResult(
+                    this.http.requestJson(endpoint).thenApply(response -> {
                 if (response.status() != HttpStatus.OK) {
                     throw new CompletionException(
                             new IllegalStateException(
@@ -103,7 +139,7 @@ public class ZaptecApiClient {
                 }
 
                 return response.data().getAsJsonArray();
-            });
+            }));
         });
     }
 
@@ -117,13 +153,15 @@ public class ZaptecApiClient {
                     .setReadTimeout(this.timeoutMs)
                     .build();
 
-            return this.http.requestJson(endpoint).thenApply(response -> {
+            this.restGetCount.incrementAndGet();
+            return this.trackResult(
+                    this.http.requestJson(endpoint).thenApply(response -> {
                 if (response.status() != HttpStatus.OK) {
                     throw new CompletionException(new IllegalStateException(
                             "Zaptec settings request failed: " + response.status()));
                 }
                 return response.data().getAsJsonObject();
-            });
+            }));
         });
     }
 
@@ -150,14 +188,16 @@ public class ZaptecApiClient {
                     .setReadTimeout(this.timeoutMs)
                     .build();
 
-            return this.http.request(endpoint).thenApply(response -> {
+            this.restPostCount.incrementAndGet();
+            return this.trackResult(
+                    this.http.request(endpoint).thenApply(response -> {
                 if (response.status() != HttpStatus.OK
                         && response.status() != HttpStatus.NO_CONTENT) {
                     throw new CompletionException(new IllegalStateException(
                             "Zaptec current update failed: " + response.status()));
                 }
                 return (Void) null;
-            });
+            }));
         });
     }
     public CompletableFuture<Void> resumeCharging() {
@@ -169,12 +209,14 @@ public class ZaptecApiClient {
                     .setConnectTimeout(this.timeoutMs)
                     .setReadTimeout(this.timeoutMs)
                     .build();
-            return this.http.request(endpoint).thenApply(response -> {
+            this.restPostCount.incrementAndGet();
+            return this.trackResult(
+                    this.http.request(endpoint).thenApply(response -> {
                 if (response.status() != HttpStatus.OK && response.status() != HttpStatus.NO_CONTENT) {
                     throw new CompletionException(new IllegalStateException("Zaptec resume failed: " + response.status()));
                 }
                 return (Void) null;
-            });
+            }));
         });
     }
 
@@ -192,7 +234,9 @@ public class ZaptecApiClient {
                     .setReadTimeout(this.timeoutMs)
                     .build();
 
-            return this.http.requestJson(endpoint).thenApply(response -> {
+            this.restGetCount.incrementAndGet();
+            return this.trackResult(
+                    this.http.requestJson(endpoint).thenApply(response -> {
                 if (response.status() != HttpStatus.OK) {
                     throw new CompletionException(
                             new IllegalStateException(
@@ -200,7 +244,7 @@ public class ZaptecApiClient {
                                     + response.status()));
                 }
                 return response.data().getAsJsonObject();
-            });
+            }));
         });
     }
 
@@ -253,7 +297,9 @@ public class ZaptecApiClient {
                     .setReadTimeout(this.timeoutMs)
                     .build();
 
-            return this.http.request(endpoint).thenApply(response -> {
+            this.restPostCount.incrementAndGet();
+            return this.trackResult(
+                    this.http.request(endpoint).thenApply(response -> {
                 if (response.status() != HttpStatus.OK
                         && response.status() != HttpStatus.NO_CONTENT) {
                     throw new CompletionException(
@@ -262,7 +308,7 @@ public class ZaptecApiClient {
                                     + response.status()));
                 }
                 return (Void) null;
-            });
+            }));
         });
     }
 
@@ -279,14 +325,16 @@ public class ZaptecApiClient {
                     .setReadTimeout(this.timeoutMs)
                     .build();
 
-            return this.http.request(endpoint).thenApply(response -> {
+            this.restPostCount.incrementAndGet();
+            return this.trackResult(
+                    this.http.request(endpoint).thenApply(response -> {
                 if (response.status() != HttpStatus.OK
                         && response.status() != HttpStatus.NO_CONTENT) {
                     throw new CompletionException(new IllegalStateException(
                             "Zaptec phase update failed: " + response.status()));
                 }
                 return (Void) null;
-            });
+            }));
         });
     }
 }

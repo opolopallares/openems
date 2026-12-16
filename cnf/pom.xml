@@ -409,6 +409,12 @@
 		</dependency>
 		<!-- org -->
 		<dependency>
+			<!-- Apache Qpid Proton-J: Zaptec AMQP telemetry -->
+			<groupId>org.apache.qpid</groupId>
+			<artifactId>proton-j</artifactId>
+			<version>0.35.0</version>
+		</dependency>
+		<dependency>
 			<!--
 			Apache Commons Compress
 			Changelog: https://commons.apache.org/proper/commons-compress/changes.html

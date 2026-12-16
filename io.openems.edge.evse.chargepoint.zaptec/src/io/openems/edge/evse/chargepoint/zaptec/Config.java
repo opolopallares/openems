@@ -41,6 +41,30 @@ public @interface Config {
     @AttributeDefinition(name = "Installation ID")
     String installationId() default "";
 
+    @AttributeDefinition(
+        name = "Enable Service Bus",
+        description = "Receive Zaptec observations via AMQP"
+    )
+    boolean enableServiceBus() default false;
+
+    @AttributeDefinition(name = "Service Bus host")
+    String serviceBusHost() default "";
+
+    @AttributeDefinition(name = "Service Bus topic")
+    String serviceBusTopic() default "";
+
+    @AttributeDefinition(name = "Service Bus subscription")
+    String serviceBusSubscription() default "default";
+
+    @AttributeDefinition(name = "Service Bus username")
+    String serviceBusUsername() default "";
+
+    @AttributeDefinition(
+        name = "Service Bus password",
+        type = org.osgi.service.metatype.annotations.AttributeType.PASSWORD
+    )
+    String serviceBusPassword() default "";
+
     @AttributeDefinition(name = "Polling interval [s]")
     int pollingIntervalSeconds() default 10;
 

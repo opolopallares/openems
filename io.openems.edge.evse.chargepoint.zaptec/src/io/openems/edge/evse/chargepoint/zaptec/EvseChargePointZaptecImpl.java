@@ -60,6 +60,13 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
 
     private BridgeHttp httpBridge;
     private ZaptecApiClient api;
+
+    private volatile ZaptecServiceBusClient serviceBusClient;
+
+    private final ZaptecObservationCache observationCache =
+            new ZaptecObservationCache();
+
+    private volatile Object serviceBusGeneration;
     private volatile Config config;
     private volatile boolean running;
     private volatile boolean requestPending;
@@ -182,6 +189,86 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                 config.httpTimeoutSeconds());
         this.initializeTakeoverStore();
         this.running = true;
+        this.startServiceBus();
+    }
+
+    private synchronized void startServiceBus() {
+        this.stopServiceBus();
+
+        if (!this.config.enabled()
+                || !this.config.enableServiceBus()) {
+            return;
+        }
+
+        if (this.config.serviceBusHost().isBlank()
+                || this.config.serviceBusTopic().isBlank()
+                || this.config.serviceBusSubscription().isBlank()
+                || this.config.serviceBusUsername().isBlank()
+                || this.config.serviceBusPassword().isBlank()
+                || this.config.chargerId().isBlank()) {
+            LOG.warn("Zaptec Service Bus configuration incomplete; "
+                    + "using REST");
+            return;
+        }
+
+        try {
+            var credentials =
+                    new ZaptecServiceBusClient.Credentials(
+                            this.config.serviceBusHost().trim(),
+                            this.config.serviceBusTopic().trim()
+                                    + "/subscriptions/"
+                                    + this.config.serviceBusSubscription().trim(),
+                            this.config.serviceBusUsername(),
+                            this.config.serviceBusPassword());
+
+            var generation = new Object();
+            this.serviceBusGeneration = generation;
+
+            this.serviceBusClient =
+                    new ZaptecServiceBusClient(
+                            credentials,
+                            this.config.chargerId(),
+                            observation -> this.acceptServiceBusObservation(
+                                    generation, observation));
+
+            this.serviceBusClient.start();
+
+        } catch (RuntimeException e) {
+            this.stopServiceBus();
+            LOG.warn("Zaptec Service Bus initialization failed; "
+                    + "using REST");
+        }
+    }
+
+    private synchronized void acceptServiceBusObservation(
+            Object generation,
+            ZaptecMessageDecoder.Observation observation) {
+
+        if (!this.running
+                || this.serviceBusGeneration != generation) {
+            return;
+        }
+
+        this.observationCache.update(
+                new ZaptecObservationCache.Observation(
+                        observation.stateId(),
+                        observation.valueAsString(),
+                        observation.timestamp(),
+                        this.componentManager.getClock().instant(),
+                        ZaptecObservationCache.Source.AMQP));
+    }
+
+    private synchronized void stopServiceBus() {
+        this.serviceBusGeneration = null;
+
+        var client = this.serviceBusClient;
+        this.serviceBusClient = null;
+
+        if (client != null) {
+            client.close();
+        }
+
+        this.observationCache.clear();
     }
 
     private synchronized void initializeTakeoverStore() {
@@ -235,6 +322,7 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
     @Deactivate
     protected void deactivate() {
         this.running = false;
+        this.stopServiceBus();
         this.cancelLocalControlPreparation();
         this.httpBridgeFactory.unget(this.httpBridge);
         this.httpBridge = null;
@@ -554,26 +642,61 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                                 3L * this.config.pollingIntervalSeconds()) * 1000L;
     }
 
-    private synchronized void processStates(JsonArray states) {
-        this.phaseMode = -1;
-        this.phaseModeTimestamp = null;
-        this.finalStopActive = null;
-        this.reportedCurrentMa = null;
-        this.reportedCurrentTimestamp = null;
-        this.chargerState = -1;
-        this.chargerStateTimestamp = null;
+    /**
+     * Accept both REST timestamps without timezone and AMQP
+     * timestamps with explicit UTC offset.
+     */
+    private static Instant parseObservationTimestamp(String value) {
+        try {
+            return Instant.parse(value);
+        } catch (java.time.format.DateTimeParseException e) {
+            return LocalDateTime.parse(value)
+                    .toInstant(ZoneOffset.UTC);
+        }
+    }
+
+    /**
+     * Store REST observations without changing the existing
+     * REST-based control and confirmation logic.
+     */
+    private void cacheRestObservations(JsonArray states) {
+        var receivedAt = this.componentManager.getClock().instant();
+
         for (var element : states) {
-            var state = element.getAsJsonObject();
-            if (!state.has("StateId") || !state.has("ValueAsString")
-                    || state.get("ValueAsString").isJsonNull()) {
-                continue;
-            }
-
-            int id = state.get("StateId").getAsInt();
-            String value = state.get("ValueAsString").getAsString();
-
             try {
-                switch (id) {
+                var state = element.getAsJsonObject();
+
+                if (!state.has("StateId")
+                        || !state.has("ValueAsString")
+                        || !state.has("Timestamp")
+                        || state.get("ValueAsString").isJsonNull()
+                        || state.get("Timestamp").isJsonNull()) {
+                    continue;
+                }
+
+                this.observationCache.update(
+                        new ZaptecObservationCache.Observation(
+                                state.get("StateId").getAsInt(),
+                                state.get("ValueAsString").getAsString(),
+                                parseObservationTimestamp(
+                                        state.get("Timestamp").getAsString()),
+                                receivedAt,
+                                ZaptecObservationCache.Source.REST));
+
+            } catch (RuntimeException e) {
+                // Invalid observations must not replace valid cache data.
+                // Keep processing the remaining REST snapshot.
+            }
+        }
+    }
+
+    /**
+     * Apply telemetry independently of its transport source.
+     * Never confirm control writes from this method.
+     */
+    private void applyTelemetry(int stateId, String value) {
+        try {
+            switch (stateId) {
                 case 501 -> this.channel(
                         ElectricityMeter.ChannelId.VOLTAGE_L1)
                         .setNextValue((int) Math.round(
@@ -634,6 +757,61 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                     this.channel(ElectricityMeter.ChannelId.ACTIVE_POWER)
                             .setNextValue(Math.round(power));
                 }
+                case 808 -> {
+                    this.channel(EvseChargePointZaptec.ChannelId.DIAGNOSTIC_INFO).setNextValue(value);
+                    var cp = CP.matcher(value);
+                    if (cp.find()) {
+                        this.channel(EvseChargePointZaptec.ChannelId.CONTROL_PILOT_CURRENT)
+                                .setNextValue((int) Math.round(Double.parseDouble(cp.group(1)) * 1000));
+                    }
+                    var temp = TEMP.matcher(value);
+                    if (temp.find()) {
+                        float max = -Float.MAX_VALUE;
+                        for (int i = 1; i <= 5; i++) max = Math.max(max, Float.parseFloat(temp.group(i)));
+                        this.channel(EvseChargePointZaptec.ChannelId.TEMPERATURE_MAX).setNextValue(max);
+                    }
+                }
+                case 708 -> this.channel(
+                        EvseChargePointZaptec.ChannelId.ASSIGNED_CURRENT)
+                        .setNextValue((int) Math.round(
+                                Double.parseDouble(value) * 1000));
+                default -> {
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // Malformed telemetry must not affect other states.
+        }
+    }
+
+    private synchronized void processStates(JsonArray states) {
+        this.cacheRestObservations(states);
+        this.phaseMode = -1;
+        this.phaseModeTimestamp = null;
+        this.finalStopActive = null;
+        this.reportedCurrentMa = null;
+        this.reportedCurrentTimestamp = null;
+        this.chargerState = -1;
+        this.chargerStateTimestamp = null;
+        for (var element : states) {
+            var state = element.getAsJsonObject();
+            if (!state.has("StateId") || !state.has("ValueAsString")
+                    || state.get("ValueAsString").isJsonNull()) {
+                continue;
+            }
+
+            int id = state.get("StateId").getAsInt();
+            String value = state.get("ValueAsString").getAsString();
+
+            try {
+                switch (id) {
+                case 501 -> this.applyTelemetry(501, value);
+                case 502 -> this.applyTelemetry(502, value);
+                case 503 -> this.applyTelemetry(503, value);
+                case 507 -> this.applyTelemetry(507, value);
+                case 508 -> this.applyTelemetry(508, value);
+                case 509 -> this.applyTelemetry(509, value);
+                case 554 -> this.applyTelemetry(554, value);
+                case 513 -> this.applyTelemetry(513, value);
                 case 710 -> {
                     int chargerState = Integer.parseInt(value);
                     this.chargerState = chargerState;
@@ -688,24 +866,8 @@ public class EvseChargePointZaptecImpl extends AbstractOpenemsComponent
                     }
                     this.channel(EvseChargePointZaptec.ChannelId.PHASE_MODE).setNextValue(this.phaseMode);
                 }
-                case 808 -> {
-                    this.channel(EvseChargePointZaptec.ChannelId.DIAGNOSTIC_INFO).setNextValue(value);
-                    var cp = CP.matcher(value);
-                    if (cp.find()) {
-                        this.channel(EvseChargePointZaptec.ChannelId.CONTROL_PILOT_CURRENT)
-                                .setNextValue((int) Math.round(Double.parseDouble(cp.group(1)) * 1000));
-                    }
-                    var temp = TEMP.matcher(value);
-                    if (temp.find()) {
-                        float max = -Float.MAX_VALUE;
-                        for (int i = 1; i <= 5; i++) max = Math.max(max, Float.parseFloat(temp.group(i)));
-                        this.channel(EvseChargePointZaptec.ChannelId.TEMPERATURE_MAX).setNextValue(max);
-                    }
-                }
-                case 708 -> this.channel(
-                        EvseChargePointZaptec.ChannelId.ASSIGNED_CURRENT)
-                        .setNextValue((int) Math.round(
-                                Double.parseDouble(value) * 1000));
+                case 808 -> this.applyTelemetry(808, value);
+                case 708 -> this.applyTelemetry(708, value);
                 default -> {
                 }
                 }
